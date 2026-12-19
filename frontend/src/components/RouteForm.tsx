@@ -1,13 +1,26 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { CalendarClock, Loader2, Navigation, Scale } from 'lucide-react';
-import type { PlanRequestPayload } from '../types/weatherRoute';
+import type { PlanRequestPayload, ResolvedPlace } from '../types/weatherRoute';
 import { PlaceAutocompleteInput } from './PlaceAutocompleteInput';
+
+const STORAGE_KEY = 'weatherroute_last_inputs';
+const EMPTY_TRUCK_LB = 35000;
+
+interface SavedFormState {
+  origin: string;
+  originCoords?: { lat: number; lng: number };
+  destination: string;
+  destCoords?: { lat: number; lng: number };
+  departureLocal: string;
+  loadWeight: string;
+  intervalMiles: 10 | 25 | 50;
+}
 
 interface RouteFormProps {
   loading: boolean;
   onSubmit: (payload: PlanRequestPayload) => void;
-  resolvedOrigin?: { label: string; lat: number; lng: number; is_broad_region?: boolean; place_type?: string } | null;
-  resolvedDestination?: { label: string; lat: number; lng: number; is_broad_region?: boolean; place_type?: string } | null;
+  resolvedOrigin?: ResolvedPlace | null;
+  resolvedDestination?: ResolvedPlace | null;
 }
 
 function getDefaultDepartureLocal(): string {
@@ -17,20 +30,81 @@ function getDefaultDepartureLocal(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function loadSavedState(): SavedFormState {
+  const fallback: SavedFormState = {
+    origin: '',
+    destination: '',
+    departureLocal: getDefaultDepartureLocal(),
+    loadWeight: '28000',
+    intervalMiles: 25,
+  };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<SavedFormState>;
+    const savedDep = parsed.departureLocal ? new Date(parsed.departureLocal) : null;
+    const depValid =
+      savedDep &&
+      !Number.isNaN(savedDep.getTime()) &&
+      savedDep.getTime() >= Date.now() - 5 * 60 * 1000;
+
+    return {
+      origin: typeof parsed.origin === 'string' ? parsed.origin : '',
+      originCoords: parsed.originCoords,
+      destination: typeof parsed.destination === 'string' ? parsed.destination : '',
+      destCoords: parsed.destCoords,
+      departureLocal: depValid && parsed.departureLocal ? parsed.departureLocal : fallback.departureLocal,
+      loadWeight: typeof parsed.loadWeight === 'string' ? parsed.loadWeight : fallback.loadWeight,
+      intervalMiles:
+        parsed.intervalMiles === 10 || parsed.intervalMiles === 25 || parsed.intervalMiles === 50
+          ? parsed.intervalMiles
+          : 25,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export function RouteForm({
   loading,
   onSubmit,
   resolvedOrigin,
   resolvedDestination,
 }: RouteFormProps) {
-  const [origin, setOrigin] = useState('');
-  const [originCoords, setOriginCoords] = useState<{ lat: number; lng: number } | undefined>();
-  const [destination, setDestination] = useState('');
-  const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | undefined>();
-  const [departureLocal, setDepartureLocal] = useState(getDefaultDepartureLocal);
-  const [loadWeight, setLoadWeight] = useState('28000');
-  const [intervalMiles, setIntervalMiles] = useState<10 | 25 | 50>(25);
+  const [initial] = useState<SavedFormState>(loadSavedState);
+  const [origin, setOrigin] = useState(initial.origin);
+  const [originCoords, setOriginCoords] = useState<{ lat: number; lng: number } | undefined>(
+    initial.originCoords,
+  );
+  const [destination, setDestination] = useState(initial.destination);
+  const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | undefined>(
+    initial.destCoords,
+  );
+  const [departureLocal, setDepartureLocal] = useState(initial.departureLocal);
+  const [loadWeight, setLoadWeight] = useState(initial.loadWeight);
+  const [intervalMiles, setIntervalMiles] = useState<10 | 25 | 50>(initial.intervalMiles);
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const toSave: SavedFormState = {
+        origin,
+        originCoords,
+        destination,
+        destCoords,
+        departureLocal,
+        loadWeight,
+        intervalMiles,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+  }, [origin, originCoords, destination, destCoords, departureLocal, loadWeight, intervalMiles]);
+
+  const parsedWeight = Number(loadWeight);
+  const grossPreview =
+    Number.isFinite(parsedWeight) && parsedWeight > 0 ? parsedWeight + EMPTY_TRUCK_LB : EMPTY_TRUCK_LB;
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -59,7 +133,7 @@ export function RouteForm({
 
     const weightNum = Number(loadWeight);
     if (!Number.isFinite(weightNum) || weightNum <= 0 || weightNum > 200000) {
-      setValidationError('Load weight must be a positive number (1 to 200,000 lb).');
+      setValidationError('Cargo weight must be a positive number (1 to 200,000 lb).');
       return;
     }
 
@@ -76,13 +150,18 @@ export function RouteForm({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-4 space-y-3.5">
+    <form
+      onSubmit={handleSubmit}
+      className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-4 space-y-3.5"
+    >
       <div className="flex items-center justify-between">
         <h2 className="text-sm font-semibold text-[#102A43] flex items-center gap-2">
           <Navigation className="w-4 h-4 text-[#087F8C]" />
           Route &amp; Load Parameters
         </h2>
-        <span className="text-[11px] text-slate-500">Empty truck: 35,000 lb</span>
+        <span className="text-[11px] font-medium text-slate-600">
+          Gross: {grossPreview.toLocaleString()} lb
+        </span>
       </div>
 
       <PlaceAutocompleteInput
@@ -99,7 +178,8 @@ export function RouteForm({
       {resolvedOrigin && (
         <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 -mt-2 px-1">
           <span className="truncate">
-            Resolved: {resolvedOrigin.label} ({resolvedOrigin.lat.toFixed(3)}, {resolvedOrigin.lng.toFixed(3)})
+            Resolved: {resolvedOrigin.label} ({resolvedOrigin.lat.toFixed(3)},{' '}
+            {resolvedOrigin.lng.toFixed(3)})
           </span>
           {resolvedOrigin.is_broad_region && (
             <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
@@ -123,7 +203,8 @@ export function RouteForm({
       {resolvedDestination && (
         <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 -mt-2 px-1">
           <span className="truncate">
-            Resolved: {resolvedDestination.label} ({resolvedDestination.lat.toFixed(3)}, {resolvedDestination.lng.toFixed(3)})
+            Resolved: {resolvedDestination.label} ({resolvedDestination.lat.toFixed(3)},{' '}
+            {resolvedDestination.lng.toFixed(3)})
           </span>
           {resolvedDestination.is_broad_region && (
             <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
@@ -153,7 +234,7 @@ export function RouteForm({
 
         <div>
           <label htmlFor="weight-input" className="block text-xs font-semibold text-[#102A43] mb-1">
-            Load Weight (lb)
+            Cargo Weight (lb)
           </label>
           <div className="relative">
             <Scale className="w-4 h-4 text-[#087F8C] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -171,6 +252,10 @@ export function RouteForm({
           </div>
         </div>
       </div>
+
+      <p className="text-[11px] text-slate-500 -mt-1.5">
+        Cargo weight, excluding the 35,000 lb empty truck. Risk rules use cargo weight only.
+      </p>
 
       <div>
         <span className="block text-xs font-semibold text-[#102A43] mb-1">

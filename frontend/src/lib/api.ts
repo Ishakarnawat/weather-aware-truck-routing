@@ -31,6 +31,9 @@ async function parseErrorMessage(res: Response, fallback: string): Promise<strin
   } catch {
     // ignore JSON parse failure
   }
+  if (res.status === 429) return 'Provider rate limit reached. Please wait a few seconds and retry.';
+  if (res.status === 503) return 'Routing service is not configured on the server.';
+  if (res.status === 504) return 'Upstream routing or weather service timed out. Please try again.';
   return `${fallback} (HTTP ${res.status})`;
 }
 

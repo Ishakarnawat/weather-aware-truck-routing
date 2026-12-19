@@ -19,7 +19,7 @@ import { RouteCard } from './components/RouteCard';
 import { RouteForm } from './components/RouteForm';
 import { RouteMap } from './components/RouteMap';
 import { fetchCorridor, fetchHealth, planRoute, type HealthResponse } from './lib/api';
-import { getRouteLineColor } from './lib/riskColors';
+import { formatDuration, formatLocalWallIso, getRouteLineColor } from './lib/riskColors';
 import type { CorridorResponse, PlanRequestPayload, PlanResponse } from './types/weatherRoute';
 
 type HealthState =
@@ -120,6 +120,9 @@ export function App() {
 
   const selectedRoute =
     planData?.routes.find((r) => r.route_id === selectedRouteId) ?? planData?.routes[0] ?? null;
+  const recommendedRoute =
+    planData?.routes.find((r) => r.route_id === planData.recommendation.recommended_route_id) ??
+    null;
 
   return (
     <div className="min-h-screen bg-[#F5F8FC] text-[#102A43] flex flex-col">
@@ -212,7 +215,27 @@ export function App() {
                 </div>
               )}
 
-              {planData && (
+              {loadingPlan && (
+                <div className="space-y-3 animate-pulse">
+                  <div className="bg-white rounded-xl p-4 border border-slate-200 space-y-2">
+                    <div className="h-4 bg-slate-200 rounded w-1/2" />
+                    <div className="h-3 bg-slate-100 rounded w-full" />
+                    <div className="h-3 bg-slate-100 rounded w-5/6" />
+                  </div>
+                  {[1, 2, 3].map((n) => (
+                    <div key={n} className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-2">
+                      <div className="h-4 bg-slate-200 rounded w-1/3" />
+                      <div className="grid grid-cols-3 gap-2">
+                        <div className="h-6 bg-slate-100 rounded" />
+                        <div className="h-6 bg-slate-100 rounded" />
+                        <div className="h-6 bg-slate-100 rounded" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {planData && !loadingPlan && (
                 <>
                   <div
                     className={`rounded-xl p-4 border shadow-xs ${
@@ -227,8 +250,60 @@ export function App() {
                       ) : (
                         <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
                       )}
-                      <span>{planData.recommendation.headline}</span>
+                      <span>
+                        {planData.recommendation.has_safe_route
+                          ? planData.recommendation.headline
+                          : 'No safe route available — consider delaying departure'}
+                      </span>
                     </div>
+
+                    {recommendedRoute && (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 bg-white/75 rounded-lg p-2.5 my-2 text-[11px] border border-emerald-200/70">
+                        <div>
+                          <span className="text-slate-500 block">Distance</span>
+                          <span className="font-semibold text-[#102A43]">
+                            {recommendedRoute.distance_miles.toFixed(1)} mi
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Duration</span>
+                          <span className="font-semibold text-[#102A43]">
+                            {formatDuration(recommendedRoute.duration_seconds)}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Local ETA</span>
+                          <span className="font-semibold text-[#102A43]">
+                            {formatLocalWallIso(
+                              recommendedRoute.eta_local_iso,
+                              recommendedRoute.timezone_abbr,
+                              recommendedRoute.eta_utc,
+                            )}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Severe Miles</span>
+                          <span className="font-semibold text-[#102A43]">
+                            {(recommendedRoute.miles_by_risk.Severe ?? 0).toFixed(1)} mi
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">High Miles</span>
+                          <span className="font-semibold text-[#102A43]">
+                            {(recommendedRoute.miles_by_risk.High ?? 0).toFixed(1)} mi
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Avg Risk</span>
+                          <span className="font-semibold text-[#102A43]">
+                            {recommendedRoute.average_risk !== null
+                              ? recommendedRoute.average_risk.toFixed(2)
+                              : '—'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     <p className="text-xs leading-relaxed opacity-90">
                       {planData.recommendation.explanation}
                     </p>

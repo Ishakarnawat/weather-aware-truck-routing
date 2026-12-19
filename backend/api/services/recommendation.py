@@ -232,10 +232,29 @@ def recommend_routes(routes: Sequence[RouteEvaluationInput]) -> RecommendationRe
             )
     elif len(sorted_eligible) > 1:
         runner_up = sorted_eligible[1]
-        parts.append(
-            f"It is also the fastest eligible option, ahead of {runner_up.name} "
-            f"({_format_duration(runner_up.duration_seconds)}, {runner_up.average_risk or 0.0:.2f} avg risk)."
+        run_severe = runner_up.miles_by_risk[RiskLevel.SEVERE.value]
+        run_high = runner_up.miles_by_risk[RiskLevel.HIGH.value]
+        run_avg = runner_up.average_risk if runner_up.average_risk is not None else 0.0
+        diff_min = max(0, round((runner_up.duration_seconds - best.duration_seconds) / 60))
+
+        tied_on_risk = (
+            best_severe == run_severe
+            and best_high == run_high
+            and abs(best_avg - run_avg) < 1e-6
         )
+        if tied_on_risk:
+            parts.append(
+                f"Tied on weather risk ({best_severe:.1f} Severe mi, {best_high:.1f} High mi, "
+                f"{best_avg:.2f} avg risk) with {runner_up.name} — shorter travel time "
+                f"({diff_min} min faster) decided it."
+            )
+        else:
+            parts.append(
+                f"Trade-off vs {runner_up.name}: {diff_min} min faster with "
+                f"{best_severe:.1f} vs {run_severe:.1f} Severe mi, "
+                f"{best_high:.1f} vs {run_high:.1f} High mi, and "
+                f"{best_avg:.2f} vs {run_avg:.2f} avg risk."
+            )
 
     return RecommendationResult(
         recommended_route_id=best.route_id,

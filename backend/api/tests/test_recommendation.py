@@ -107,6 +107,27 @@ def test_strict_ranking_order_severe_then_high_then_avg_then_duration() -> None:
     assert "90 min longer" in result.explanation or "Trade-off" in result.explanation
 
 
+def test_risk_tie_explains_time_decided_it() -> None:
+    r1 = RouteEvaluationInput(
+        route_id="r1",
+        name="Route 1",
+        distance_miles=50.0,
+        duration_seconds=3600,
+        checkpoints=[CheckpointRiskInput(0.0, RiskLevel.LOW), CheckpointRiskInput(50.0, RiskLevel.LOW)],
+    )
+    r2 = RouteEvaluationInput(
+        route_id="r2",
+        name="Route 2",
+        distance_miles=55.0,
+        duration_seconds=4500,
+        checkpoints=[CheckpointRiskInput(0.0, RiskLevel.LOW), CheckpointRiskInput(55.0, RiskLevel.LOW)],
+    )
+    result = recommend_routes([r2, r1])
+    assert result.recommended_route_id == "r1"
+    assert "shorter travel time" in result.explanation.lower()
+    assert "15 min faster" in result.explanation
+
+
 def test_no_travel_and_incomplete_forecast_are_ineligible() -> None:
     r_no_travel = RouteEvaluationInput(
         route_id="r_nt",

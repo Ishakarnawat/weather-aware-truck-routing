@@ -59,7 +59,7 @@ export function RouteCard({
         ) : !route.eligible ? (
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-100 text-rose-800 border border-rose-200">
             <Ban className="w-3 h-3" />
-            Ineligible
+            {route.incomplete_forecast ? 'Partial forecast' : 'Ineligible'}
           </span>
         ) : null}
       </div>
