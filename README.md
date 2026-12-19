@@ -95,6 +95,10 @@ cd frontend && npm run lint && npm run build
 
 ---
 
-## Deployment
+## Live Deployment
+- **Live App (Vercel):** https://weather-aware-truck-routing-self-one.vercel.app
+- **Backend API (Render):** https://weather-aware-truck-routing-a6jw.onrender.com/api/health
+- **Walkthrough Video:** *(Add your Loom or Google Drive video link here)*
+
 - **Backend (Render):** Configured via [`render.yaml`](render.yaml) using `gunicorn config.wsgi:application --chdir backend`, `DJANGO_DEBUG=False`, `DJANGO_ALLOWED_HOSTS`, and `CORS_ALLOWED_ORIGINS`.
 - **Frontend (Vercel):** Configured via [`frontend/vercel.json`](frontend/vercel.json) with `VITE_API_BASE_URL` pointing to the Render backend URL. The header displays `"Waking the server..."` when the free-tier backend is cold-starting.

@@ -738,11 +738,11 @@ class OsrmPhotonRoutingProvider:
 
 
 class OpenRouteServiceProvider:
-    """OpenRouteService v2 (driving-hgv truck mode) + Pelias geocoding/autocomplete."""
+    """OpenRouteService v2 (driving-hgv truck mode) + Pelias geocoding/autocomplete via HeiGIT API."""
 
-    DIRECTIONS_URL = "https://api.openrouteservice.org/v2/directions/driving-hgv/geojson"
-    AUTOCOMPLETE_URL = "https://api.openrouteservice.org/geocode/autocomplete"
-    SEARCH_URL = "https://api.openrouteservice.org/geocode/search"
+    DIRECTIONS_URL = "https://api.heigit.org/openrouteservice/v2/directions/driving-hgv/geojson"
+    AUTOCOMPLETE_URL = "https://api.heigit.org/pelias/v1/autocomplete"
+    SEARCH_URL = "https://api.heigit.org/pelias/v1/search"
 
     def __init__(
         self,
