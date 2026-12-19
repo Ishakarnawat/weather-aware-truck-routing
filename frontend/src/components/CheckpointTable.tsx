@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpDown, Filter } from 'lucide-react';
 import { formatLocalWallIso, RISK_RANK_WEIGHT } from '../lib/riskColors';
 import type { RouteOption } from '../types/weatherRoute';
@@ -10,7 +10,7 @@ interface CheckpointTableProps {
   onSelectCheckpoint: (index: number) => void;
 }
 
-export function CheckpointTable({
+export const CheckpointTable = memo(function CheckpointTable({
   route,
   focusedCheckpointIndex,
   onSelectCheckpoint,
@@ -158,4 +158,4 @@ export function CheckpointTable({
       </div>
     </div>
   );
-}
+});

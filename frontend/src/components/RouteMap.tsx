@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { memo, useCallback, useEffect, useRef } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -64,7 +64,7 @@ function buildCheckpointPopupHtml(cp: Checkpoint): string {
   `;
 }
 
-export function RouteMap({
+export const RouteMap = memo(function RouteMap({
   routes,
   selectedRouteId,
   recommendedRouteId,
@@ -503,4 +503,4 @@ export function RouteMap({
       </div>
     </div>
   );
-}
+});

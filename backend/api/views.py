@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import threading
+import time
 from django.conf import settings
 from rest_framework.decorators import api_view
 from rest_framework.request import Request
@@ -34,6 +38,9 @@ from .services.weather import OpenMeteoClient, WeatherProviderError
 from .services.weather_fixtures import create_fixture_weather_client
 
 _WEATHER_CLIENT = OpenMeteoClient()
+_PLAN_LOCK = threading.Lock()
+_PLAN_CACHE: dict[str, tuple[float, dict]] = {}
+_PLAN_CACHE_TTL_SECONDS = 15.0
 
 
 def get_routing_provider() -> RoutingProvider:
@@ -116,6 +123,7 @@ def autocomplete(request: Request) -> Response:
 @api_view(["POST"])
 def plan_route(request: Request) -> Response:
     """Plan up to 3 truck routes, sample ETA weather checkpoints, and recommend the safest route."""
+    t_start = time.perf_counter()
     serializer = PlanRequestSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(
@@ -124,6 +132,33 @@ def plan_route(request: Request) -> Response:
         )
 
     data = serializer.validated_data
+    cache_key = hashlib.sha256(
+        json.dumps(
+            {
+                "origin": data["origin"],
+                "destination": data["destination"],
+                "origin_lat": data.get("origin_lat"),
+                "origin_lng": data.get("origin_lng"),
+                "destination_lat": data.get("destination_lat"),
+                "destination_lng": data.get("destination_lng"),
+                "departure_time": data["departure_time"].isoformat(),
+                "departure_is_origin_local": bool(data.get("departure_is_origin_local")),
+                "load_weight_lb": float(data["load_weight_lb"]),
+                "sampling_interval_miles": int(data["sampling_interval_miles"]),
+                "fixture": settings.WEATHER_FIXTURE if settings.DEBUG else "",
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
+    now_mono = time.monotonic()
+    with _PLAN_LOCK:
+        cached = _PLAN_CACHE.get(cache_key)
+        if cached is not None and now_mono < cached[0]:
+            cached_payload = dict(cached[1])
+            cached_payload["cached"] = True
+            cached_payload["timing_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
+            return Response(cached_payload)
     load_weight_lb: float = float(data["load_weight_lb"])
     interval_miles: int = int(data["sampling_interval_miles"])
     empty_truck_lb: int = settings.EMPTY_TRUCK_WEIGHT_LB
@@ -324,51 +359,55 @@ def plan_route(request: Request) -> Response:
     dep_local_iso, dep_tz_abbr = format_local_eta(departure_time, origin_tz)
     fixture_active = settings.WEATHER_FIXTURE if (settings.DEBUG and settings.WEATHER_FIXTURE) else None
 
-    return Response(
-        {
-            "origin": {
-                "label": origin_loc.label,
-                "lat": origin_loc.lat,
-                "lng": origin_loc.lng,
-                "place_type": origin_loc.place_type,
-                "is_broad_region": origin_loc.is_broad_region,
-                "confidence": origin_loc.confidence,
-            },
-            "destination": {
-                "label": dest_loc.label,
-                "lat": dest_loc.lat,
-                "lng": dest_loc.lng,
-                "place_type": dest_loc.place_type,
-                "is_broad_region": dest_loc.is_broad_region,
-                "confidence": dest_loc.confidence,
-            },
-            "departure_time": departure_time.isoformat(),
-            "departure_local_iso": dep_local_iso,
-            "origin_timezone": origin_tz,
-            "origin_timezone_abbr": dep_tz_abbr,
-            "load_weight_lb": load_weight_lb,
-            "empty_truck_weight_lb": empty_truck_lb,
-            "gross_weight_lb": gross_weight_lb,
-            "sampling_interval_miles": interval_miles,
-            "rest_breaks_modeled": False,
-            "routing_mode": route_result.routing_mode,
-            "duration_label": route_result.duration_label,
-            "fixture_mode": fixture_active,
-            "fewer_routes_reason": route_result.fewer_routes_reason,
-            "recommendation": {
-                "recommended_route_id": rec.recommended_route_id,
-                "has_safe_route": rec.has_safe_route,
-                "headline": rec.headline,
-                "explanation": rec.explanation,
-            },
-            "routes": routes_payload,
-        }
-    )
+    payload = {
+        "origin": {
+            "label": origin_loc.label,
+            "lat": origin_loc.lat,
+            "lng": origin_loc.lng,
+            "place_type": origin_loc.place_type,
+            "is_broad_region": origin_loc.is_broad_region,
+            "confidence": origin_loc.confidence,
+        },
+        "destination": {
+            "label": dest_loc.label,
+            "lat": dest_loc.lat,
+            "lng": dest_loc.lng,
+            "place_type": dest_loc.place_type,
+            "is_broad_region": dest_loc.is_broad_region,
+            "confidence": dest_loc.confidence,
+        },
+        "departure_time": departure_time.isoformat(),
+        "departure_local_iso": dep_local_iso,
+        "origin_timezone": origin_tz,
+        "origin_timezone_abbr": dep_tz_abbr,
+        "load_weight_lb": load_weight_lb,
+        "empty_truck_weight_lb": empty_truck_lb,
+        "gross_weight_lb": gross_weight_lb,
+        "sampling_interval_miles": interval_miles,
+        "rest_breaks_modeled": False,
+        "routing_mode": route_result.routing_mode,
+        "duration_label": route_result.duration_label,
+        "fixture_mode": fixture_active,
+        "fewer_routes_reason": route_result.fewer_routes_reason,
+        "recommendation": {
+            "recommended_route_id": rec.recommended_route_id,
+            "has_safe_route": rec.has_safe_route,
+            "headline": rec.headline,
+            "explanation": rec.explanation,
+        },
+        "routes": routes_payload,
+        "cached": False,
+        "timing_ms": round((time.perf_counter() - t_start) * 1000, 1),
+    }
+    with _PLAN_LOCK:
+        _PLAN_CACHE[cache_key] = (time.monotonic() + _PLAN_CACHE_TTL_SECONDS, payload)
+    return Response(payload)
 
 
 @api_view(["POST"])
 def corridor_heatmap(request: Request) -> Response:
     """Return 0..48h weather risk grid along the routes' corridor."""
+    t_start = time.perf_counter()
     serializer = CorridorRequestSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(
@@ -390,4 +429,5 @@ def corridor_heatmap(request: Request) -> Response:
     except WeatherProviderError as exc:
         return Response({"error": str(exc)}, status=exc.status_code)
 
+    payload["timing_ms"] = round((time.perf_counter() - t_start) * 1000, 1)
     return Response(payload)

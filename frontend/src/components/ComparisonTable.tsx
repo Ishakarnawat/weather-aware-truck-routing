@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { formatDuration, formatLocalWallIso } from '../lib/riskColors';
 import type { RouteOption } from '../types/weatherRoute';
 
@@ -8,7 +9,7 @@ interface ComparisonTableProps {
   onSelectRoute: (routeId: string) => void;
 }
 
-export function ComparisonTable({
+export const ComparisonTable = memo(function ComparisonTable({
   routes,
   selectedRouteId,
   recommendedRouteId,
@@ -122,4 +123,4 @@ export function ComparisonTable({
       </div>
     </div>
   );
-}
+});

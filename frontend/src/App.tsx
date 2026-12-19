@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -77,12 +77,17 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [heatmapPlaying]);
 
-  const handleSelectRoute = (routeId: string) => {
+  const handleSelectRoute = useCallback((routeId: string) => {
     setSelectedRouteId(routeId);
     setFocusedCheckpointIndex(null);
-  };
+  }, []);
 
-  const handlePlanSubmit = async (payload: PlanRequestPayload) => {
+  const handleSelectCheckpoint = useCallback((idx: number) => {
+    setFocusedCheckpointIndex(idx);
+  }, []);
+
+  const handlePlanSubmit = useCallback(async (payload: PlanRequestPayload) => {
+    if (loadingPlan) return;
     setLoadingPlan(true);
     setPlanError(null);
     setHeatmapPlaying(false);
@@ -116,7 +121,7 @@ export function App() {
     } finally {
       setLoadingPlan(false);
     }
-  };
+  }, [loadingPlan]);
 
   const selectedRoute =
     planData?.routes.find((r) => r.route_id === selectedRouteId) ?? planData?.routes[0] ?? null;
@@ -362,7 +367,7 @@ export function App() {
               hoveredRouteId={hoveredRouteId}
               focusedCheckpointIndex={focusedCheckpointIndex}
               onSelectRoute={handleSelectRoute}
-              onSelectCheckpoint={(idx) => setFocusedCheckpointIndex(idx)}
+              onSelectCheckpoint={handleSelectCheckpoint}
               corridorData={corridorData}
               heatmapEnabled={heatmapEnabled}
               heatmapHour={heatmapHour}
@@ -416,7 +421,7 @@ export function App() {
               <CheckpointTable
                 route={selectedRoute}
                 focusedCheckpointIndex={focusedCheckpointIndex}
-                onSelectCheckpoint={(idx) => setFocusedCheckpointIndex(idx)}
+                onSelectCheckpoint={handleSelectCheckpoint}
               />
             )}
           </section>
