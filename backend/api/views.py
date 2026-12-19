@@ -24,17 +24,23 @@ from .services.recommendation import (
 from .services.risk import calculate_overall_risk
 from .services.routing_provider import (
     HereRoutingProvider,
+    OsrmPhotonRoutingProvider,
     PlaceLocation,
     ProviderError,
+    RoutingProvider,
 )
 from .services.weather import OpenMeteoClient, WeatherProviderError
 
 _WEATHER_CLIENT = OpenMeteoClient()
 
 
-def get_routing_provider() -> HereRoutingProvider:
+def get_routing_provider() -> RoutingProvider:
     """Factory for the configured routing/geocoding provider."""
-    return HereRoutingProvider(api_key=settings.HERE_API_KEY)
+    if settings.ROUTING_PROVIDER == "here" or (
+        settings.ROUTING_PROVIDER == "auto" and settings.HERE_API_KEY
+    ):
+        return HereRoutingProvider(api_key=settings.HERE_API_KEY)
+    return OsrmPhotonRoutingProvider()
 
 
 def get_weather_client() -> OpenMeteoClient:

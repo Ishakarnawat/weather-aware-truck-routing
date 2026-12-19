@@ -350,3 +350,205 @@ class HereRoutingProvider:
             )
 
         return RouteFetchResult(routes=accepted, fewer_routes_reason=fewer_reason)
+
+
+class OsrmPhotonRoutingProvider:
+    """Zero-key OpenStreetMap fallback using Komoot Photon (geocoding) + OSRM (routing)."""
+
+    PHOTON_URL = "https://photon.komoot.io/api"
+    OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
+
+    def __init__(
+        self,
+        http_client: httpx.Client | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self._external_client = http_client
+        self._timeout = timeout_seconds
+
+    def _get_json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
+        headers = {"User-Agent": "WeatherRoute/1.0 (https://github.com/Ishakarnawat/weather-aware-truck-routing)"}
+        try:
+            if self._external_client is not None:
+                resp = self._external_client.get(url, params=params, headers=headers, timeout=self._timeout)
+            else:
+                with httpx.Client(timeout=self._timeout) as client:
+                    resp = client.get(url, params=params, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError("Routing/geocoding request timed out. Please try again.") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Routing/geocoding network error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderRateLimitError("OpenStreetMap routing rate limit exceeded. Please wait and retry.")
+        if resp.status_code >= 400:
+            raise ProviderError(f"Routing/geocoding provider returned HTTP {resp.status_code}.")
+        return resp.json()
+
+    @staticmethod
+    def _format_photon_label(props: dict[str, Any]) -> tuple[str, str]:
+        name = str(props.get("name") or props.get("city") or props.get("street") or "").strip()
+        parts = [
+            str(props.get(k) or "").strip()
+            for k in ("name", "city", "state", "country")
+            if props.get(k)
+        ]
+        # Deduplicate consecutive identical parts
+        deduped: list[str] = []
+        for p in parts:
+            if not deduped or deduped[-1].lower() != p.lower():
+                deduped.append(p)
+        label = ", ".join(deduped) or name or "Unknown location"
+        title = name or deduped[0] if deduped else label
+        return title, label
+
+    def autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]:
+        data = self._get_json(self.PHOTON_URL, {"q": query, "limit": limit, "lang": "en"})
+        suggestions: list[PlaceSuggestion] = []
+        for idx, feat in enumerate(data.get("features", [])):
+            coords = (feat.get("geometry") or {}).get("coordinates") or []
+            if len(coords) < 2:
+                continue
+            lng, lat = float(coords[0]), float(coords[1])
+            props = feat.get("properties") or {}
+            title, label = self._format_photon_label(props)
+            osm_id = props.get("osm_id") or idx
+            suggestions.append(
+                PlaceSuggestion(
+                    id=f"osm:{osm_id}:{idx}",
+                    title=title,
+                    label=label,
+                    lat=lat,
+                    lng=lng,
+                )
+            )
+        return suggestions
+
+    def geocode(self, query: str) -> PlaceLocation:
+        suggestions = self.autocomplete(query=query, limit=1)
+        if not suggestions:
+            raise GeocodingNotFoundError(f"Could not find location for '{query}'.")
+        top = suggestions[0]
+        return PlaceLocation(label=top.label, lat=top.lat, lng=top.lng)
+
+    def _request_osrm(
+        self,
+        waypoints: list[tuple[float, float]],
+        alternatives: bool = True,
+    ) -> list[dict[str, Any]]:
+        coord_str = ";".join(f"{lng:.6f},{lat:.6f}" for lat, lng in waypoints)
+        url = f"{self.OSRM_URL}/{coord_str}"
+        data = self._get_json(
+            url,
+            {
+                "alternatives": "true" if alternatives else "false",
+                "overview": "full",
+                "geometries": "geojson",
+                "steps": "true",
+            },
+        )
+        if data.get("code") != "Ok":
+            return []
+        return list(data.get("routes", []))
+
+    @staticmethod
+    def _parse_osrm_route(route_obj: dict[str, Any], index: int) -> RawRoute | None:
+        raw_coords = (route_obj.get("geometry") or {}).get("coordinates") or []
+        if len(raw_coords) < 2:
+            return None
+        coords = [(float(pt[1]), float(pt[0])) for pt in raw_coords]
+        distance_meters = int(round(float(route_obj.get("distance", 0))))
+        duration_seconds = int(round(float(route_obj.get("duration", 0))))
+
+        # Build step-level spans by matching step distances to cumulative polyline offsets
+        spans: list[dict[str, Any]] = []
+        legs = route_obj.get("legs") or []
+        steps = [step for leg in legs for step in (leg.get("steps") or [])]
+        if steps and len(coords) >= 2:
+            total_step_dist = sum(float(s.get("distance", 0)) for s in steps)
+            if total_step_dist > 0:
+                cum = 0.0
+                for step in steps:
+                    offset = min(len(coords) - 1, round((cum / total_step_dist) * (len(coords) - 1)))
+                    spans.append(
+                        {
+                            "offset": offset,
+                            "duration": float(step.get("duration", 0)),
+                            "length": float(step.get("distance", 0)),
+                        }
+                    )
+                    cum += float(step.get("distance", 0))
+
+        return RawRoute(
+            route_id=f"route-{index + 1}",
+            name=f"Route {index + 1}",
+            coords=coords,
+            distance_meters=distance_meters,
+            duration_seconds=duration_seconds,
+            spans=spans,
+        )
+
+    def get_truck_routes(
+        self,
+        origin: tuple[float, float],
+        destination: tuple[float, float],
+        departure_time: datetime,
+        gross_weight_lb: float,
+    ) -> RouteFetchResult:
+        _ = (departure_time, gross_weight_lb)
+        direct_miles = haversine_miles(origin[0], origin[1], destination[0], destination[1])
+        raw_candidates = self._request_osrm([origin, destination], alternatives=True)
+
+        accepted: list[RawRoute] = []
+
+        def _try_accept(candidate: dict[str, Any]) -> None:
+            if len(accepted) >= 3:
+                return
+            parsed = self._parse_osrm_route(candidate, len(accepted))
+            if parsed is None:
+                return
+            route_miles = parsed.distance_meters / METERS_PER_MILE
+            if has_backtracking(parsed.coords, route_miles, direct_miles):
+                return
+            if any(is_near_duplicate_route(parsed.coords, existing.coords) for existing in accepted):
+                return
+            accepted.append(
+                RawRoute(
+                    route_id=f"route-{len(accepted) + 1}",
+                    name=f"Route {len(accepted) + 1}",
+                    coords=parsed.coords,
+                    distance_meters=parsed.distance_meters,
+                    duration_seconds=parsed.duration_seconds,
+                    spans=parsed.spans,
+                )
+            )
+
+        for cand in raw_candidates:
+            _try_accept(cand)
+
+        if len(accepted) < 3:
+            for via_pt in compute_offset_via_points(origin, destination):
+                if len(accepted) >= 3:
+                    break
+                try:
+                    via_candidates = self._request_osrm([origin, via_pt, destination], alternatives=False)
+                except ProviderError:
+                    continue
+                for cand in via_candidates:
+                    _try_accept(cand)
+
+        if not accepted:
+            raise NoRouteFoundError(
+                "No valid route could be found between the selected origin and destination."
+            )
+
+        fewer_reason = (
+            "Using OpenStreetMap (OSRM + Photon) routing because HERE_API_KEY is not configured; "
+            "commercial truck weight/bridge restrictions are not enforced."
+        )
+        if len(accepted) < 3:
+            fewer_reason += (
+                f" Only {len(accepted)} distinct non-backtracking route(s) exist between these locations."
+            )
+
+        return RouteFetchResult(routes=accepted, fewer_routes_reason=fewer_reason)
