@@ -169,117 +169,117 @@ export function App() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
-        {/* Left Side Panel (scrollable results on desktop) */}
-        <aside className="space-y-4 order-2 lg:order-1">
-          <div className="lg:hidden flex items-center justify-between bg-white rounded-xl px-4 py-2.5 border border-slate-200 shadow-xs">
-            <span className="text-xs font-semibold text-[#102A43]">
-              {planData ? 'Route Planner & Options' : 'Trip Parameters'}
-            </span>
-            <button
-              type="button"
-              onClick={() => setMobileSheetExpanded((v) => !v)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-[#087F8C]"
-            >
-              {mobileSheetExpanded ? (
+      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 space-y-5">
+        <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
+          {/* Left Side Panel (scrolls while map stays sticky on desktop) */}
+          <aside className="space-y-4 order-2 lg:order-1">
+            <div className="lg:hidden flex items-center justify-between bg-white rounded-xl px-4 py-2.5 border border-slate-200 shadow-xs">
+              <span className="text-xs font-semibold text-[#102A43]">
+                {planData ? 'Route Planner & Options' : 'Trip Parameters'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileSheetExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#087F8C]"
+              >
+                {mobileSheetExpanded ? (
+                  <>
+                    Collapse <ChevronDown className="w-4 h-4" />
+                  </>
+                ) : (
+                  <>
+                    Expand <ChevronUp className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className={`${mobileSheetExpanded ? 'block' : 'hidden lg:block'} space-y-4`}>
+              <RouteForm
+                loading={loadingPlan}
+                onSubmit={handlePlanSubmit}
+                resolvedOrigin={planData?.origin ?? null}
+                resolvedDestination={planData?.destination ?? null}
+              />
+
+              {planError && (
+                <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-xs">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-semibold mb-0.5">Unable to Plan Route</div>
+                    <p>{planError}</p>
+                  </div>
+                </div>
+              )}
+
+              {planData && (
                 <>
-                  Collapse <ChevronDown className="w-4 h-4" />
-                </>
-              ) : (
-                <>
-                  Expand <ChevronUp className="w-4 h-4" />
+                  <div
+                    className={`rounded-xl p-4 border shadow-xs ${
+                      planData.recommendation.has_safe_route
+                        ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                        : 'bg-rose-50 border-rose-300 text-rose-950'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-semibold text-sm mb-1.5">
+                      {planData.recommendation.has_safe_route ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                      ) : (
+                        <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+                      )}
+                      <span>{planData.recommendation.headline}</span>
+                    </div>
+                    <p className="text-xs leading-relaxed opacity-90">
+                      {planData.recommendation.explanation}
+                    </p>
+                  </div>
+
+                  {planData.fewer_routes_reason && !bannerDismissed && (
+                    <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2 text-xs flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2">
+                        <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{planData.fewer_routes_reason}</span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Dismiss notice"
+                        onClick={() => setBannerDismissed(true)}
+                        className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between px-1">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                        Route Options ({planData.routes.length})
+                      </h2>
+                      <span className="text-[11px] text-slate-500">
+                        {planData.duration_label ?? 'truck routing'} · Gross:{' '}
+                        {planData.gross_weight_lb.toLocaleString()} lb
+                      </span>
+                    </div>
+                    {planData.routes.map((route, idx) => (
+                      <RouteCard
+                        key={route.route_id}
+                        route={route}
+                        routeColor={getRouteLineColor(idx)}
+                        isSelected={route.route_id === selectedRoute?.route_id}
+                        isRecommended={route.route_id === planData.recommendation.recommended_route_id}
+                        onSelect={() => handleSelectRoute(route.route_id)}
+                        onHover={(hovered) => setHoveredRouteId(hovered ? route.route_id : null)}
+                      />
+                    ))}
+                  </div>
                 </>
               )}
-            </button>
-          </div>
+            </div>
+          </aside>
 
-          <div className={`${mobileSheetExpanded ? 'block' : 'hidden lg:block'} space-y-4`}>
-            <RouteForm
-              loading={loadingPlan}
-              onSubmit={handlePlanSubmit}
-              resolvedOrigin={planData?.origin ?? null}
-              resolvedDestination={planData?.destination ?? null}
-            />
-
-            {planError && (
-              <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-xs">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold mb-0.5">Unable to Plan Route</div>
-                  <p>{planError}</p>
-                </div>
-              </div>
-            )}
-
-            {planData && (
-              <>
-                <div
-                  className={`rounded-xl p-4 border shadow-xs ${
-                    planData.recommendation.has_safe_route
-                      ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
-                      : 'bg-rose-50 border-rose-300 text-rose-950'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 font-semibold text-sm mb-1.5">
-                    {planData.recommendation.has_safe_route ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                    ) : (
-                      <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
-                    )}
-                    <span>{planData.recommendation.headline}</span>
-                  </div>
-                  <p className="text-xs leading-relaxed opacity-90">
-                    {planData.recommendation.explanation}
-                  </p>
-                </div>
-
-                {planData.fewer_routes_reason && !bannerDismissed && (
-                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2 text-xs flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2">
-                      <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                      <span>{planData.fewer_routes_reason}</span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Dismiss notice"
-                      onClick={() => setBannerDismissed(true)}
-                      className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between px-1">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                      Route Options ({planData.routes.length})
-                    </h2>
-                    <span className="text-[11px] text-slate-500">
-                      {planData.duration_label ?? 'truck routing'} · Gross:{' '}
-                      {planData.gross_weight_lb.toLocaleString()} lb
-                    </span>
-                  </div>
-                  {planData.routes.map((route, idx) => (
-                    <RouteCard
-                      key={route.route_id}
-                      route={route}
-                      routeColor={getRouteLineColor(idx)}
-                      isSelected={route.route_id === selectedRoute?.route_id}
-                      isRecommended={route.route_id === planData.recommendation.recommended_route_id}
-                      onSelect={() => handleSelectRoute(route.route_id)}
-                      onHover={(hovered) => setHoveredRouteId(hovered ? route.route_id : null)}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-        </aside>
-
-        {/* Main Map (sticky on desktop) + Tables */}
-        <section className="space-y-4 min-w-0 order-1 lg:order-2">
-          <div className="lg:sticky lg:top-4 z-10 space-y-3">
+          {/* Sticky Map + Heatmap Controls */}
+          <section className="lg:sticky lg:top-4 space-y-3 min-w-0 order-1 lg:order-2">
             <RouteMap
               routes={planData?.routes ?? []}
               selectedRouteId={selectedRoute?.route_id ?? null}
@@ -309,42 +309,43 @@ export function App() {
                 onTogglePlay={() => setHeatmapPlaying((p) => !p)}
               />
             )}
-          </div>
 
-          {!planData && !loadingPlan && (
-            <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6 text-center space-y-2">
-              <div className="mx-auto w-10 h-10 rounded-full bg-[#087F8C]/10 text-[#087F8C] flex items-center justify-center">
-                <Compass className="w-5 h-5" />
+            {!planData && !loadingPlan && (
+              <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6 text-center space-y-2">
+                <div className="mx-auto w-10 h-10 rounded-full bg-[#087F8C]/10 text-[#087F8C] flex items-center justify-center">
+                  <Compass className="w-5 h-5" />
+                </div>
+                <h2 className="text-sm font-semibold text-[#102A43]">
+                  Enter Origin, Destination, and Load Weight
+                </h2>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  WeatherRoute evaluates up to 3 commercial truck routes, samples hourly weather at
+                  every checkpoint ETA, and recommends the safest option for your load.
+                </p>
               </div>
-              <h2 className="text-sm font-semibold text-[#102A43]">
-                Enter Origin, Destination, and Load Weight
-              </h2>
-              <p className="text-xs text-slate-500 max-w-md mx-auto">
-                WeatherRoute evaluates up to 3 commercial truck routes, samples hourly weather at
-                every checkpoint ETA, and recommends the safest option for your load.
-              </p>
-            </div>
-          )}
+            )}
+          </section>
+        </div>
 
-          {planData && (
-            <>
-              <ComparisonTable
-                routes={planData.routes}
-                selectedRouteId={selectedRoute?.route_id ?? null}
-                recommendedRouteId={planData.recommendation.recommended_route_id}
-                onSelectRoute={handleSelectRoute}
+        {/* Full-width Tables Below (never overlap sticky map) */}
+        {planData && (
+          <section className="space-y-4">
+            <ComparisonTable
+              routes={planData.routes}
+              selectedRouteId={selectedRoute?.route_id ?? null}
+              recommendedRouteId={planData.recommendation.recommended_route_id}
+              onSelectRoute={handleSelectRoute}
+            />
+
+            {selectedRoute && (
+              <CheckpointTable
+                route={selectedRoute}
+                focusedCheckpointIndex={focusedCheckpointIndex}
+                onSelectCheckpoint={(idx) => setFocusedCheckpointIndex(idx)}
               />
-
-              {selectedRoute && (
-                <CheckpointTable
-                  route={selectedRoute}
-                  focusedCheckpointIndex={focusedCheckpointIndex}
-                  onSelectCheckpoint={(idx) => setFocusedCheckpointIndex(idx)}
-                />
-              )}
-            </>
-          )}
-        </section>
+            )}
+          </section>
+        )}
       </main>
     </div>
   );

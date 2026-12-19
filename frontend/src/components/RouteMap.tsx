@@ -106,7 +106,7 @@ export function RouteMap({
     const currentSelectedId = selectedIdRef.current;
     const currentRecId = recommendedIdRef.current;
 
-    const labelFractions = [0.34, 0.52, 0.68];
+    const labelFractions = [0.22, 0.50, 0.78];
     currentRoutes.forEach((route, idx) => {
       if (route.geometry.length < 2) return;
       const frac = labelFractions[idx % labelFractions.length];
