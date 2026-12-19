@@ -84,6 +84,7 @@ REST_FRAMEWORK = {
 
 # WeatherRoute provider & domain settings
 HERE_API_KEY = os.environ.get("HERE_API_KEY", "").strip()
+ORS_API_KEY = os.environ.get("ORS_API_KEY", "").strip()
 ROUTING_PROVIDER = os.environ.get("ROUTING_PROVIDER", "auto").strip().lower()
 EMPTY_TRUCK_WEIGHT_LB = int(os.environ.get("EMPTY_TRUCK_WEIGHT_LB", "35000"))
 FALLBACK_TRUCK_MAX_MPH = float(os.environ.get("FALLBACK_TRUCK_MAX_MPH", "55"))

@@ -28,6 +28,7 @@ from .services.recommendation import (
 from .services.risk import calculate_overall_risk
 from .services.routing_provider import (
     HereRoutingProvider,
+    OpenRouteServiceProvider,
     OsrmPhotonRoutingProvider,
     PlaceLocation,
     ProviderError,
@@ -49,6 +50,10 @@ def get_routing_provider() -> RoutingProvider:
         settings.ROUTING_PROVIDER == "auto" and settings.HERE_API_KEY
     ):
         return HereRoutingProvider(api_key=settings.HERE_API_KEY)
+    if settings.ROUTING_PROVIDER == "ors" or (
+        settings.ROUTING_PROVIDER == "auto" and settings.ORS_API_KEY
+    ):
+        return OpenRouteServiceProvider(api_key=settings.ORS_API_KEY)
     return OsrmPhotonRoutingProvider(fallback_max_mph=settings.FALLBACK_TRUCK_MAX_MPH)
 
 

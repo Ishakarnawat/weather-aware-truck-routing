@@ -405,10 +405,14 @@ class HereRoutingProvider:
 
 
 class OsrmPhotonRoutingProvider:
-    """Zero-key OpenStreetMap fallback using Komoot Photon (geocoding) + OSRM (routing)."""
+    """Zero-key OpenStreetMap fallback using Komoot Photon / Nominatim + OSRM."""
 
     PHOTON_URL = "https://photon.komoot.io/api"
-    OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
+    NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+    OSRM_URLS = (
+        "https://router.project-osrm.org/route/v1/driving",
+        "https://routing.openstreetmap.de/routed-car/route/v1/driving",
+    )
 
     _BROAD_TYPES = frozenset({"state", "region", "country", "county", "province", "administrative"})
     _CITY_TYPES = frozenset({"city", "town", "village", "municipality", "borough", "suburb", "locality"})
@@ -417,7 +421,7 @@ class OsrmPhotonRoutingProvider:
     def __init__(
         self,
         http_client: httpx.Client | None = None,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 10.0,
         fallback_max_mph: float = 55.0,
     ) -> None:
         self._external_client = http_client
@@ -471,6 +475,53 @@ class OsrmPhotonRoutingProvider:
             return raw_type, False, "medium", 2
         return raw_type, True, "low", 3
 
+    def _nominatim_autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]:
+        headers = {"User-Agent": "WeatherRoute/1.0 (https://github.com/Ishakarnawat/weather-aware-truck-routing)"}
+        params = {"q": query, "format": "jsonv2", "addressdetails": 1, "limit": max(limit, 8)}
+        try:
+            if self._external_client is not None:
+                resp = self._external_client.get(self.NOMINATIM_URL, params=params, headers=headers, timeout=self._timeout)
+            else:
+                with httpx.Client(timeout=self._timeout) as client:
+                    resp = client.get(self.NOMINATIM_URL, params=params, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError("Geocoding request timed out. Please try again.") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Geocoding network error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderRateLimitError("OpenStreetMap geocoding rate limit exceeded. Please retry.")
+        if resp.status_code >= 400:
+            raise ProviderError(f"Nominatim returned HTTP {resp.status_code}.")
+
+        ranked: list[tuple[int, int, PlaceSuggestion]] = []
+        for idx, item in enumerate(resp.json()):
+            lat = float(item["lat"])
+            lng = float(item["lon"])
+            addresstype = str(item.get("addresstype") or item.get("type") or "place").lower()
+            is_broad = addresstype in self._BROAD_TYPES
+            priority = 0 if addresstype in self._ADDRESS_TYPES else (1 if addresstype in self._CITY_TYPES else (3 if is_broad else 2))
+            display = str(item.get("display_name") or query)
+            title = str(item.get("name") or display.split(",")[0]).strip()
+            ranked.append(
+                (
+                    priority,
+                    idx,
+                    PlaceSuggestion(
+                        id=f"nom:{item.get('place_id', idx)}",
+                        title=title,
+                        label=display,
+                        lat=lat,
+                        lng=lng,
+                        place_type=addresstype,
+                        is_broad_region=is_broad,
+                        confidence="low" if is_broad else "high",
+                    ),
+                )
+            )
+        ranked.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in ranked[:limit]]
+
     def autocomplete(
         self,
         query: str,
@@ -483,7 +534,11 @@ class OsrmPhotonRoutingProvider:
             params["lat"] = bias_lat
             params["lon"] = bias_lng
 
-        data = self._get_json(self.PHOTON_URL, params)
+        try:
+            data = self._get_json(self.PHOTON_URL, params)
+        except ProviderError:
+            return self._nominatim_autocomplete(query=query, limit=limit)
+
         ranked: list[tuple[int, int, PlaceSuggestion]] = []
         for idx, feat in enumerate(data.get("features", [])):
             coords = (feat.get("geometry") or {}).get("coordinates") or []
@@ -538,19 +593,24 @@ class OsrmPhotonRoutingProvider:
         alternatives: bool = True,
     ) -> list[dict[str, Any]]:
         coord_str = ";".join(f"{lng:.6f},{lat:.6f}" for lat, lng in waypoints)
-        url = f"{self.OSRM_URL}/{coord_str}"
-        data = self._get_json(
-            url,
-            {
-                "alternatives": "true" if alternatives else "false",
-                "overview": "full",
-                "geometries": "geojson",
-                "steps": "true",
-            },
-        )
-        if data.get("code") != "Ok":
-            return []
-        return list(data.get("routes", []))
+        params = {
+            "alternatives": "true" if alternatives else "false",
+            "overview": "full",
+            "geometries": "geojson",
+            "steps": "true",
+        }
+        last_exc: ProviderError | None = None
+        for base_url in self.OSRM_URLS:
+            try:
+                data = self._get_json(f"{base_url}/{coord_str}", params)
+                if data.get("code") == "Ok":
+                    return list(data.get("routes", []))
+            except ProviderError as exc:
+                last_exc = exc
+                continue
+        if last_exc is not None:
+            raise last_exc
+        return []
 
     def _parse_osrm_route(self, route_obj: dict[str, Any], index: int) -> RawRoute | None:
         raw_coords = (route_obj.get("geometry") or {}).get("coordinates") or []
@@ -674,4 +734,251 @@ class OsrmPhotonRoutingProvider:
             fewer_routes_reason=fewer_reason,
             routing_mode="osrm_car_fallback",
             duration_label="estimated, car routing",
+        )
+
+
+class OpenRouteServiceProvider:
+    """OpenRouteService v2 (driving-hgv truck mode) + Pelias geocoding/autocomplete."""
+
+    DIRECTIONS_URL = "https://api.openrouteservice.org/v2/directions/driving-hgv/geojson"
+    AUTOCOMPLETE_URL = "https://api.openrouteservice.org/geocode/autocomplete"
+    SEARCH_URL = "https://api.openrouteservice.org/geocode/search"
+
+    def __init__(
+        self,
+        api_key: str,
+        http_client: httpx.Client | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self._external_client = http_client
+        self._timeout = timeout_seconds
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not self.api_key:
+            raise MissingApiKeyError("ORS_API_KEY is not configured.")
+        headers = {"Authorization": self.api_key, "Content-Type": "application/json; charset=utf-8"}
+        try:
+            if self._external_client is not None:
+                resp = self._external_client.request(
+                    method, url, params=params, json=json_body, headers=headers, timeout=self._timeout
+                )
+            else:
+                with httpx.Client(timeout=self._timeout) as client:
+                    resp = client.request(method, url, params=params, json=json_body, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError("OpenRouteService request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"OpenRouteService network error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderRateLimitError("OpenRouteService rate limit exceeded. Please retry.")
+        if resp.status_code in (401, 403):
+            raise ProviderError("OpenRouteService API key was rejected. Verify ORS_API_KEY.")
+        if resp.status_code >= 400:
+            raise ProviderError(f"OpenRouteService returned HTTP {resp.status_code}.")
+        return resp.json()
+
+    def autocomplete(
+        self,
+        query: str,
+        limit: int = 6,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> list[PlaceSuggestion]:
+        params: dict[str, Any] = {"api_key": self.api_key, "text": query, "size": limit}
+        if bias_lat is not None and bias_lng is not None:
+            params["focus.point.lat"] = bias_lat
+            params["focus.point.lon"] = bias_lng
+        data = self._request("GET", self.AUTOCOMPLETE_URL, params=params)
+        suggestions: list[PlaceSuggestion] = []
+        for idx, feat in enumerate(data.get("features", [])):
+            coords = (feat.get("geometry") or {}).get("coordinates") or []
+            if len(coords) < 2:
+                continue
+            props = feat.get("properties") or {}
+            layer = str(props.get("layer") or "place").lower()
+            is_broad = layer in ("region", "macroregion", "country", "county", "dependency")
+            label = str(props.get("label") or props.get("name") or query)
+            title = str(props.get("name") or label)
+            suggestions.append(
+                PlaceSuggestion(
+                    id=str(props.get("id") or f"ors:{idx}"),
+                    title=title,
+                    label=label,
+                    lat=float(coords[1]),
+                    lng=float(coords[0]),
+                    place_type=layer,
+                    is_broad_region=is_broad,
+                    confidence="low" if is_broad else "high",
+                )
+            )
+        return suggestions
+
+    def geocode(
+        self,
+        query: str,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> PlaceLocation:
+        params: dict[str, Any] = {"api_key": self.api_key, "text": query, "size": 5}
+        if bias_lat is not None and bias_lng is not None:
+            params["focus.point.lat"] = bias_lat
+            params["focus.point.lon"] = bias_lng
+        data = self._request("GET", self.SEARCH_URL, params=params)
+        features = data.get("features", [])
+        if not features:
+            raise GeocodingNotFoundError(f"Could not find location for '{query}'.")
+        preferred = sorted(
+            features,
+            key=lambda f: 1 if str((f.get("properties") or {}).get("layer") or "").lower() in ("region", "country") else 0,
+        )
+        top = preferred[0]
+        coords = (top.get("geometry") or {}).get("coordinates") or []
+        props = top.get("properties") or {}
+        layer = str(props.get("layer") or "place").lower()
+        is_broad = layer in ("region", "macroregion", "country", "county")
+        return PlaceLocation(
+            label=str(props.get("label") or props.get("name") or query),
+            lat=float(coords[1]),
+            lng=float(coords[0]),
+            place_type=layer,
+            is_broad_region=is_broad,
+            confidence="low" if is_broad else "high",
+        )
+
+    @staticmethod
+    def _parse_ors_feature(feat: dict[str, Any], index: int) -> RawRoute | None:
+        raw_coords = (feat.get("geometry") or {}).get("coordinates") or []
+        if len(raw_coords) < 2:
+            return None
+        coords = [(float(pt[1]), float(pt[0])) for pt in raw_coords]
+        props = feat.get("properties") or {}
+        summary = props.get("summary") or {}
+        distance_meters = int(round(float(summary.get("distance", 0))))
+        duration_seconds = int(round(float(summary.get("duration", 0))))
+        segments = props.get("segments") or []
+        steps = [s for seg in segments for s in (seg.get("steps") or [])]
+        spans: list[dict[str, Any]] = []
+        cum_miles = 0.0
+        for step in steps:
+            step_m = max(0.0, float(step.get("distance", 0)))
+            step_mi = step_m / METERS_PER_MILE
+            spans.append(
+                {
+                    "start_miles": cum_miles,
+                    "end_miles": cum_miles + step_mi,
+                    "duration": max(0.0, float(step.get("duration", 0))),
+                    "length": step_m,
+                }
+            )
+            cum_miles += step_mi
+        return RawRoute(
+            route_id=f"route-{index + 1}",
+            name=f"Route {index + 1}",
+            coords=coords,
+            distance_meters=distance_meters,
+            duration_seconds=duration_seconds,
+            spans=spans,
+        )
+
+    def get_truck_routes(
+        self,
+        origin: tuple[float, float],
+        destination: tuple[float, float],
+        departure_time: datetime,
+        gross_weight_lb: float,
+    ) -> RouteFetchResult:
+        _ = departure_time
+        direct_miles = haversine_miles(origin[0], origin[1], destination[0], destination[1])
+        weight_metric_tons = round(max(3.5, (gross_weight_lb * LB_TO_KG) / 1000.0), 2)
+        base_body: dict[str, Any] = {
+            "coordinates": [[origin[1], origin[0]], [destination[1], destination[0]]],
+            "options": {"vehicle_type": "hgv", "weight": weight_metric_tons},
+        }
+        features: list[dict[str, Any]] = []
+        try:
+            alt_data = self._request(
+                "POST",
+                self.DIRECTIONS_URL,
+                json_body={
+                    **base_body,
+                    "alternative_routes": {"target_count": 3, "weight_factor": 1.4, "share_factor": 0.6},
+                },
+            )
+            features = list(alt_data.get("features", []))
+        except ProviderError:
+            # ORS alternative_routes only supports <=100km; fall back to single + offset via routes
+            single_data = self._request("POST", self.DIRECTIONS_URL, json_body=base_body)
+            features = list(single_data.get("features", []))
+
+        accepted: list[RawRoute] = []
+
+        def _try_accept(feat: dict[str, Any]) -> None:
+            if len(accepted) >= 3:
+                return
+            parsed = self._parse_ors_feature(feat, len(accepted))
+            if parsed is None:
+                return
+            route_miles = parsed.distance_meters / METERS_PER_MILE
+            if has_backtracking(parsed.coords, route_miles, direct_miles):
+                return
+            if any(is_near_duplicate_route(parsed.coords, existing.coords) for existing in accepted):
+                return
+            accepted.append(
+                RawRoute(
+                    route_id=f"route-{len(accepted) + 1}",
+                    name=f"Route {len(accepted) + 1}",
+                    coords=parsed.coords,
+                    distance_meters=parsed.distance_meters,
+                    duration_seconds=parsed.duration_seconds,
+                    spans=parsed.spans,
+                )
+            )
+
+        for feat in features:
+            _try_accept(feat)
+
+        if len(accepted) < 3:
+            for via_pt in compute_offset_via_points(origin, destination):
+                if len(accepted) >= 3:
+                    break
+                try:
+                    via_data = self._request(
+                        "POST",
+                        self.DIRECTIONS_URL,
+                        json_body={
+                            "coordinates": [
+                                [origin[1], origin[0]],
+                                [via_pt[1], via_pt[0]],
+                                [destination[1], destination[0]],
+                            ],
+                            "options": {"vehicle_type": "hgv", "weight": weight_metric_tons},
+                        },
+                    )
+                    for feat in via_data.get("features", []):
+                        _try_accept(feat)
+                except ProviderError:
+                    continue
+
+        if not accepted:
+            raise NoRouteFoundError("No valid truck route could be found via OpenRouteService.")
+
+        fewer_reason = None
+        if len(accepted) < 3:
+            fewer_reason = (
+                f"Only {len(accepted)} distinct non-backtracking HGV route(s) exist between these locations."
+            )
+        return RouteFetchResult(
+            routes=accepted,
+            fewer_routes_reason=fewer_reason,
+            routing_mode="here_truck",
+            duration_label="truck routing (ORS HGV)",
         )
