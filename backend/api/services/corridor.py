@@ -35,11 +35,10 @@ def build_corridor_grid(
     if not raw_samples:
         return []
 
-    # Expand slightly around the corridor (center + +/- 0.15 deg lat/lng) and deduplicate
-    # iteratively adjusting grid cell precision so total points stay <= max_points.
-    for decimals in (1, 0):
+    # Keep corridor points tightly hugging the actual routes (~4 mile buffer)
+    for decimals in (2, 1):
         grid_points: dict[tuple[float, float], tuple[float, float]] = {}
-        offsets = ((0.0, 0.0), (0.18, 0.0), (-0.18, 0.0), (0.0, 0.18), (0.0, -0.18))
+        offsets = ((0.0, 0.0), (0.05, 0.0), (-0.05, 0.0), (0.0, 0.05), (0.0, -0.05))
         for lat, lng in raw_samples:
             for d_lat, d_lng in offsets:
                 c_lat = max(-89.9, min(89.9, round(lat + d_lat, decimals)))

@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Compass,
   FlaskConical,
   Info,
@@ -17,6 +19,7 @@ import { RouteCard } from './components/RouteCard';
 import { RouteForm } from './components/RouteForm';
 import { RouteMap } from './components/RouteMap';
 import { fetchCorridor, fetchHealth, planRoute, type HealthResponse } from './lib/api';
+import { getRouteLineColor } from './lib/riskColors';
 import type { CorridorResponse, PlanRequestPayload, PlanResponse } from './types/weatherRoute';
 
 type HealthState =
@@ -30,6 +33,8 @@ export function App() {
   const [planError, setPlanError] = useState<string | null>(null);
   const [planData, setPlanData] = useState<PlanResponse | null>(null);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+  const [hoveredRouteId, setHoveredRouteId] = useState<string | null>(null);
+  const [focusedCheckpointIndex, setFocusedCheckpointIndex] = useState<number | null>(null);
 
   const [corridorData, setCorridorData] = useState<CorridorResponse | null>(null);
   const [loadingCorridor, setLoadingCorridor] = useState(false);
@@ -38,6 +43,7 @@ export function App() {
   const [heatmapHour, setHeatmapHour] = useState(0);
   const [heatmapPlaying, setHeatmapPlaying] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [mobileSheetExpanded, setMobileSheetExpanded] = useState(true);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -71,6 +77,11 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [heatmapPlaying]);
 
+  const handleSelectRoute = (routeId: string) => {
+    setSelectedRouteId(routeId);
+    setFocusedCheckpointIndex(null);
+  };
+
   const handlePlanSubmit = async (payload: PlanRequestPayload) => {
     setLoadingPlan(true);
     setPlanError(null);
@@ -78,6 +89,7 @@ export function App() {
     setHeatmapHour(0);
     setCorridorData(null);
     setCorridorError(null);
+    setFocusedCheckpointIndex(null);
 
     try {
       const result = await planRoute(payload);
@@ -86,7 +98,6 @@ export function App() {
         result.recommendation.recommended_route_id ?? result.routes[0]?.route_id ?? null,
       );
 
-      // Load all 0..48h corridor heatmap points once
       setLoadingCorridor(true);
       fetchCorridor(
         result.routes.map((r) => ({ route_id: r.route_id, geometry: r.geometry })),
@@ -158,114 +169,147 @@ export function App() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
-        <aside className="space-y-4">
-          <RouteForm
-            loading={loadingPlan}
-            onSubmit={handlePlanSubmit}
-            resolvedOrigin={planData?.origin ?? null}
-            resolvedDestination={planData?.destination ?? null}
-          />
-
-          {planError && (
-            <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-xs">
-              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold mb-0.5">Unable to Plan Route</div>
-                <p>{planError}</p>
-              </div>
-            </div>
-          )}
-
-          {planData && (
-            <>
-              <div
-                className={`rounded-xl p-4 border shadow-xs ${
-                  planData.recommendation.has_safe_route
-                    ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
-                    : 'bg-rose-50 border-rose-300 text-rose-950'
-                }`}
-              >
-                <div className="flex items-center gap-2 font-semibold text-sm mb-1.5">
-                  {planData.recommendation.has_safe_route ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  ) : (
-                    <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
-                  )}
-                  <span>{planData.recommendation.headline}</span>
-                </div>
-                <p className="text-xs leading-relaxed opacity-90">
-                  {planData.recommendation.explanation}
-                </p>
-              </div>
-
-              {planData.fewer_routes_reason && !bannerDismissed && (
-                <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2 text-xs flex items-start justify-between gap-2">
-                  <div className="flex items-start gap-2">
-                    <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                    <span>{planData.fewer_routes_reason}</span>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Dismiss notice"
-                    onClick={() => setBannerDismissed(true)}
-                    className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
+      <main className="flex-1 max-w-[1600px] w-full mx-auto p-3 sm:p-5 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
+        {/* Left Side Panel (scrollable results on desktop) */}
+        <aside className="space-y-4 order-2 lg:order-1">
+          <div className="lg:hidden flex items-center justify-between bg-white rounded-xl px-4 py-2.5 border border-slate-200 shadow-xs">
+            <span className="text-xs font-semibold text-[#102A43]">
+              {planData ? 'Route Planner & Options' : 'Trip Parameters'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMobileSheetExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#087F8C]"
+            >
+              {mobileSheetExpanded ? (
+                <>
+                  Collapse <ChevronDown className="w-4 h-4" />
+                </>
+              ) : (
+                <>
+                  Expand <ChevronUp className="w-4 h-4" />
+                </>
               )}
+            </button>
+          </div>
 
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between px-1">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                    Route Options ({planData.routes.length})
-                  </h2>
-                  <span className="text-[11px] text-slate-500">
-                    {planData.duration_label ?? 'truck routing'} · Gross: {planData.gross_weight_lb.toLocaleString()} lb
-                  </span>
+          <div className={`${mobileSheetExpanded ? 'block' : 'hidden lg:block'} space-y-4`}>
+            <RouteForm
+              loading={loadingPlan}
+              onSubmit={handlePlanSubmit}
+              resolvedOrigin={planData?.origin ?? null}
+              resolvedDestination={planData?.destination ?? null}
+            />
+
+            {planError && (
+              <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-xs">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold mb-0.5">Unable to Plan Route</div>
+                  <p>{planError}</p>
                 </div>
-                {planData.routes.map((route) => (
-                  <RouteCard
-                    key={route.route_id}
-                    route={route}
-                    isSelected={route.route_id === selectedRoute?.route_id}
-                    isRecommended={route.route_id === planData.recommendation.recommended_route_id}
-                    onSelect={() => setSelectedRouteId(route.route_id)}
-                  />
-                ))}
               </div>
-            </>
-          )}
+            )}
+
+            {planData && (
+              <>
+                <div
+                  className={`rounded-xl p-4 border shadow-xs ${
+                    planData.recommendation.has_safe_route
+                      ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                      : 'bg-rose-50 border-rose-300 text-rose-950'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-semibold text-sm mb-1.5">
+                    {planData.recommendation.has_safe_route ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    ) : (
+                      <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+                    )}
+                    <span>{planData.recommendation.headline}</span>
+                  </div>
+                  <p className="text-xs leading-relaxed opacity-90">
+                    {planData.recommendation.explanation}
+                  </p>
+                </div>
+
+                {planData.fewer_routes_reason && !bannerDismissed && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2 text-xs flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>{planData.fewer_routes_reason}</span>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Dismiss notice"
+                      onClick={() => setBannerDismissed(true)}
+                      className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between px-1">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                      Route Options ({planData.routes.length})
+                    </h2>
+                    <span className="text-[11px] text-slate-500">
+                      {planData.duration_label ?? 'truck routing'} · Gross:{' '}
+                      {planData.gross_weight_lb.toLocaleString()} lb
+                    </span>
+                  </div>
+                  {planData.routes.map((route, idx) => (
+                    <RouteCard
+                      key={route.route_id}
+                      route={route}
+                      routeColor={getRouteLineColor(idx)}
+                      isSelected={route.route_id === selectedRoute?.route_id}
+                      isRecommended={route.route_id === planData.recommendation.recommended_route_id}
+                      onSelect={() => handleSelectRoute(route.route_id)}
+                      onHover={(hovered) => setHoveredRouteId(hovered ? route.route_id : null)}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         </aside>
 
-        <section className="space-y-4 min-w-0">
-          <RouteMap
-            routes={planData?.routes ?? []}
-            selectedRouteId={selectedRoute?.route_id ?? null}
-            recommendedRouteId={planData?.recommendation.recommended_route_id ?? null}
-            onSelectRoute={setSelectedRouteId}
-            corridorData={corridorData}
-            heatmapEnabled={heatmapEnabled}
-            heatmapHour={heatmapHour}
-          />
-
-          {planData && (
-            <CorridorHeatmapControls
-              baseHourUtc={corridorData?.base_hour_utc ?? null}
-              loading={loadingCorridor}
-              error={corridorError}
-              enabled={heatmapEnabled}
-              hour={heatmapHour}
-              playing={heatmapPlaying}
-              onToggleEnabled={() => setHeatmapEnabled((v) => !v)}
-              onChangeHour={(h) => {
-                setHeatmapPlaying(false);
-                setHeatmapHour(h);
-              }}
-              onTogglePlay={() => setHeatmapPlaying((p) => !p)}
+        {/* Main Map (sticky on desktop) + Tables */}
+        <section className="space-y-4 min-w-0 order-1 lg:order-2">
+          <div className="lg:sticky lg:top-4 z-10 space-y-3">
+            <RouteMap
+              routes={planData?.routes ?? []}
+              selectedRouteId={selectedRoute?.route_id ?? null}
+              recommendedRouteId={planData?.recommendation.recommended_route_id ?? null}
+              hoveredRouteId={hoveredRouteId}
+              focusedCheckpointIndex={focusedCheckpointIndex}
+              onSelectRoute={handleSelectRoute}
+              onSelectCheckpoint={(idx) => setFocusedCheckpointIndex(idx)}
+              corridorData={corridorData}
+              heatmapEnabled={heatmapEnabled}
+              heatmapHour={heatmapHour}
             />
-          )}
+
+            {planData && (
+              <CorridorHeatmapControls
+                baseHourUtc={corridorData?.base_hour_utc ?? null}
+                loading={loadingCorridor}
+                error={corridorError}
+                enabled={heatmapEnabled}
+                hour={heatmapHour}
+                playing={heatmapPlaying}
+                onToggleEnabled={() => setHeatmapEnabled((v) => !v)}
+                onChangeHour={(h) => {
+                  setHeatmapPlaying(false);
+                  setHeatmapHour(h);
+                }}
+                onTogglePlay={() => setHeatmapPlaying((p) => !p)}
+              />
+            )}
+          </div>
 
           {!planData && !loadingPlan && (
             <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6 text-center space-y-2">
@@ -288,10 +332,16 @@ export function App() {
                 routes={planData.routes}
                 selectedRouteId={selectedRoute?.route_id ?? null}
                 recommendedRouteId={planData.recommendation.recommended_route_id}
-                onSelectRoute={setSelectedRouteId}
+                onSelectRoute={handleSelectRoute}
               />
 
-              {selectedRoute && <CheckpointTable route={selectedRoute} />}
+              {selectedRoute && (
+                <CheckpointTable
+                  route={selectedRoute}
+                  focusedCheckpointIndex={focusedCheckpointIndex}
+                  onSelectCheckpoint={(idx) => setFocusedCheckpointIndex(idx)}
+                />
+              )}
             </>
           )}
         </section>

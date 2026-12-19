@@ -62,6 +62,21 @@ export const RISK_LEVEL_ORDER: RiskLevel[] = [
   'Unavailable',
 ];
 
+export const RISK_RANK_WEIGHT: Record<RiskLevel, number> = {
+  Low: 0,
+  Moderate: 1,
+  High: 2,
+  Severe: 3,
+  'No Travel': 4,
+  Unavailable: 5,
+};
+
+export const ROUTE_LINE_COLORS = ['#087F8C', '#2563EB', '#9333EA'] as const;
+
+export function getRouteLineColor(index: number): string {
+  return ROUTE_LINE_COLORS[index % ROUTE_LINE_COLORS.length];
+}
+
 export function formatDuration(seconds: number): string {
   const totalMinutes = Math.max(0, Math.round(seconds / 60));
   const hours = Math.floor(totalMinutes / 60);

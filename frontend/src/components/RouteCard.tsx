@@ -1,19 +1,35 @@
-import { Award, Ban, Clock, Route as RouteIcon } from 'lucide-react';
-import { formatDuration, formatEtaUtc, RISK_LEVEL_ORDER, RISK_STYLES } from '../lib/riskColors';
+import { Award, Ban, Clock, MapPin } from 'lucide-react';
+import {
+  formatDuration,
+  formatLocalWallIso,
+  RISK_LEVEL_ORDER,
+  RISK_STYLES,
+} from '../lib/riskColors';
 import type { RouteOption } from '../types/weatherRoute';
 
 interface RouteCardProps {
   route: RouteOption;
+  routeColor: string;
   isSelected: boolean;
   isRecommended: boolean;
   onSelect: () => void;
+  onHover: (hovered: boolean) => void;
 }
 
-export function RouteCard({ route, isSelected, isRecommended, onSelect }: RouteCardProps) {
+export function RouteCard({
+  route,
+  routeColor,
+  isSelected,
+  isRecommended,
+  onSelect,
+  onHover,
+}: RouteCardProps) {
   return (
     <button
       type="button"
       onClick={onSelect}
+      onMouseEnter={() => onHover(true)}
+      onMouseLeave={() => onHover(false)}
       className={`w-full text-left rounded-xl p-3.5 border transition-all cursor-pointer ${
         isSelected
           ? 'bg-white border-[#087F8C] ring-2 ring-[#087F8C]/25 shadow-sm'
@@ -22,7 +38,11 @@ export function RouteCard({ route, isSelected, isRecommended, onSelect }: RouteC
     >
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="flex items-center gap-2">
-          <RouteIcon className="w-4 h-4 text-[#102A43]" />
+          <span
+            className="w-3 h-3 rounded-sm shrink-0 border border-black/10"
+            style={{ backgroundColor: routeColor }}
+            aria-hidden="true"
+          />
           <span className="font-semibold text-sm text-[#102A43]">{route.name}</span>
           {route.rank !== null && (
             <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
@@ -44,7 +64,7 @@ export function RouteCard({ route, isSelected, isRecommended, onSelect }: RouteC
         ) : null}
       </div>
 
-      <div className="grid grid-cols-3 gap-2 text-xs text-slate-600 mb-2.5">
+      <div className="grid grid-cols-3 gap-2 text-xs text-slate-600 mb-2">
         <div>
           <span className="block text-[10px] uppercase tracking-wide text-slate-400">Distance</span>
           <span className="font-semibold text-[#102A43]">{route.distance_miles.toFixed(1)} mi</span>
@@ -64,11 +84,19 @@ export function RouteCard({ route, isSelected, isRecommended, onSelect }: RouteC
         </div>
       </div>
 
-      <div className="text-[11px] text-slate-500 mb-2">
-        ETA: <span className="font-medium text-slate-700">{formatEtaUtc(route.eta_utc)}</span>
+      <div className="flex items-center justify-between text-[11px] text-slate-500 mb-2">
+        <span>
+          ETA:{' '}
+          <span className="font-medium text-slate-700">
+            {formatLocalWallIso(route.eta_local_iso, route.timezone_abbr, route.eta_utc)}
+          </span>
+        </span>
+        <span className="inline-flex items-center gap-1 text-slate-500">
+          <MapPin className="w-3 h-3" />
+          {route.checkpoints.length} checkpoints
+        </span>
       </div>
 
-      {/* Miles per risk bar */}
       <div className="w-full h-2 rounded-full overflow-hidden bg-slate-100 flex mb-1.5">
         {RISK_LEVEL_ORDER.map((lvl) => {
           const miles = route.miles_by_risk[lvl] ?? 0;
