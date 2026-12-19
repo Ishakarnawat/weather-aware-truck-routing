@@ -1,6 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Activity, CloudLightning, Truck } from 'lucide-react';
-import { fetchHealth, type HealthResponse } from './lib/api';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Compass,
+  Info,
+  ShieldAlert,
+  Truck,
+} from 'lucide-react';
+import { CheckpointTable } from './components/CheckpointTable';
+import { ComparisonTable } from './components/ComparisonTable';
+import { RouteCard } from './components/RouteCard';
+import { RouteForm } from './components/RouteForm';
+import { RouteMap } from './components/RouteMap';
+import { fetchHealth, planRoute, type HealthResponse } from './lib/api';
+import type { PlanRequestPayload, PlanResponse } from './types/weatherRoute';
 
 type HealthState =
   | { status: 'loading'; slow: boolean }
@@ -9,6 +23,10 @@ type HealthState =
 
 export function App() {
   const [health, setHealth] = useState<HealthState>({ status: 'loading', slow: false });
+  const [loadingPlan, setLoadingPlan] = useState(false);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [planData, setPlanData] = useState<PlanResponse | null>(null);
+  const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -34,20 +52,44 @@ export function App() {
     };
   }, []);
 
+  const handlePlanSubmit = async (payload: PlanRequestPayload) => {
+    setLoadingPlan(true);
+    setPlanError(null);
+    try {
+      const result = await planRoute(payload);
+      setPlanData(result);
+      setSelectedRouteId(
+        result.recommendation.recommended_route_id ?? result.routes[0]?.route_id ?? null,
+      );
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to plan route.';
+      setPlanError(message);
+    } finally {
+      setLoadingPlan(false);
+    }
+  };
+
+  const selectedRoute =
+    planData?.routes.find((r) => r.route_id === selectedRouteId) ?? planData?.routes[0] ?? null;
+
   return (
     <div className="min-h-screen bg-[#F5F8FC] text-[#102A43] flex flex-col">
-      <header className="bg-[#102A43] text-white px-6 py-3.5 shadow-sm flex items-center justify-between">
+      <header className="bg-[#102A43] text-white px-4 sm:px-6 py-3 shadow-sm flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <div className="bg-[#087F8C] p-1.5 rounded-lg">
             <Truck className="w-5 h-5 text-white" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold tracking-tight leading-tight">WeatherRoute</h1>
-            <p className="text-xs text-slate-300">Weather-Aware Truck Route Planner</p>
+            <h1 className="text-base sm:text-lg font-semibold tracking-tight leading-tight">
+              WeatherRoute
+            </h1>
+            <p className="text-[11px] sm:text-xs text-slate-300">
+              Weather- &amp; Load-Aware Truck Route Planner
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex items-center gap-2 text-xs shrink-0">
           {health.status === 'loading' && (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-700/80 text-slate-200">
               <Activity className="w-3.5 h-3.5 animate-pulse" />
@@ -72,16 +114,110 @@ export function App() {
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center p-6">
-        <div className="max-w-lg w-full bg-white rounded-xl shadow-sm border border-slate-200/80 p-6 text-center space-y-3">
-          <div className="mx-auto w-11 h-11 rounded-full bg-[#087F8C]/10 text-[#087F8C] flex items-center justify-center">
-            <CloudLightning className="w-6 h-6" />
-          </div>
-          <h2 className="text-base font-semibold">Phase 1 Foundation Ready</h2>
-          <p className="text-sm text-slate-600">
-            Backend health check and CORS are configured. Risk engine, routing, weather, and interactive map will be wired in the next phases.
-          </p>
-        </div>
+      <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
+        {/* Side Panel */}
+        <aside className="space-y-4">
+          <RouteForm loading={loadingPlan} onSubmit={handlePlanSubmit} />
+
+          {planError && (
+            <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-xs">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold mb-0.5">Unable to Plan Route</div>
+                <p>{planError}</p>
+              </div>
+            </div>
+          )}
+
+          {planData && (
+            <>
+              <div
+                className={`rounded-xl p-4 border shadow-xs ${
+                  planData.recommendation.has_safe_route
+                    ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                    : 'bg-rose-50 border-rose-300 text-rose-950'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold text-sm mb-1.5">
+                  {planData.recommendation.has_safe_route ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+                  )}
+                  <span>{planData.recommendation.headline}</span>
+                </div>
+                <p className="text-xs leading-relaxed opacity-90">
+                  {planData.recommendation.explanation}
+                </p>
+              </div>
+
+              {planData.fewer_routes_reason && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 text-xs flex items-start gap-2">
+                  <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>{planData.fewer_routes_reason}</span>
+                </div>
+              )}
+
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between px-1">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Route Options ({planData.routes.length})
+                  </h2>
+                  <span className="text-[11px] text-slate-500">
+                    Gross: {planData.gross_weight_lb.toLocaleString()} lb
+                  </span>
+                </div>
+                {planData.routes.map((route) => (
+                  <RouteCard
+                    key={route.route_id}
+                    route={route}
+                    isSelected={route.route_id === selectedRoute?.route_id}
+                    isRecommended={route.route_id === planData.recommendation.recommended_route_id}
+                    onSelect={() => setSelectedRouteId(route.route_id)}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+        </aside>
+
+        {/* Main Map & Tables Area */}
+        <section className="space-y-4 min-w-0">
+          <RouteMap
+            routes={planData?.routes ?? []}
+            selectedRouteId={selectedRoute?.route_id ?? null}
+            recommendedRouteId={planData?.recommendation.recommended_route_id ?? null}
+            onSelectRoute={setSelectedRouteId}
+          />
+
+          {!planData && !loadingPlan && (
+            <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6 text-center space-y-2">
+              <div className="mx-auto w-10 h-10 rounded-full bg-[#087F8C]/10 text-[#087F8C] flex items-center justify-center">
+                <Compass className="w-5 h-5" />
+              </div>
+              <h2 className="text-sm font-semibold text-[#102A43]">
+                Enter Origin, Destination, and Load Weight
+              </h2>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                WeatherRoute evaluates up to 3 commercial truck routes, samples hourly weather at
+                every checkpoint ETA, and recommends the safest option for your load.
+              </p>
+            </div>
+          )}
+
+          {planData && (
+            <>
+              <ComparisonTable
+                routes={planData.routes}
+                selectedRouteId={selectedRoute?.route_id ?? null}
+                recommendedRouteId={planData.recommendation.recommended_route_id}
+                onSelectRoute={setSelectedRouteId}
+              />
+
+              {selectedRoute && <CheckpointTable route={selectedRoute} />}
+            </>
+          )}
+        </section>
       </main>
     </div>
   );
