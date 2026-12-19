@@ -81,3 +81,27 @@ export function formatEtaUtc(iso: string): string {
     minute: '2-digit',
   });
 }
+
+/**
+ * Format a timezone-offset ISO string (e.g. "2026-12-20T14:30:00-06:00")
+ * in that location's own local wall-clock time, with its zone abbreviation.
+ */
+export function formatLocalWallIso(localIso?: string, abbr?: string, fallbackUtcIso?: string): string {
+  if (!localIso) {
+    return fallbackUtcIso ? formatEtaUtc(fallbackUtcIso) : '';
+  }
+  const match = localIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!match) {
+    return fallbackUtcIso ? formatEtaUtc(fallbackUtcIso) : localIso;
+  }
+  const [, year, month, day, hour, minute] = match;
+  const fakeUtc = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute)));
+  const formatted = fakeUtc.toLocaleString('en-US', {
+    timeZone: 'UTC',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return abbr ? `${formatted} ${abbr}` : formatted;
+}

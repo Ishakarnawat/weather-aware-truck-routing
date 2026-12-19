@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -10,6 +11,7 @@ import httpx
 from .geo import (
     METERS_PER_MILE,
     compute_offset_via_points,
+    cumulative_distances_miles,
     has_backtracking,
     haversine_miles,
     is_near_duplicate_route,
@@ -55,6 +57,9 @@ class PlaceSuggestion:
     label: str
     lat: float
     lng: float
+    place_type: str = "place"
+    is_broad_region: bool = False
+    confidence: str = "high"
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,9 @@ class PlaceLocation:
     label: str
     lat: float
     lng: float
+    place_type: str = "place"
+    is_broad_region: bool = False
+    confidence: str = "high"
 
 
 @dataclass(frozen=True)
@@ -84,14 +92,27 @@ class RouteFetchResult:
 
     routes: list[RawRoute]
     fewer_routes_reason: str | None = None
+    routing_mode: str = "here_truck"
+    duration_label: str = "truck routing"
 
 
 class RoutingProvider(Protocol):
     """Provider interface for geocoding, autocomplete, and truck routing."""
 
-    def autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]: ...
+    def autocomplete(
+        self,
+        query: str,
+        limit: int = 6,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> list[PlaceSuggestion]: ...
 
-    def geocode(self, query: str) -> PlaceLocation: ...
+    def geocode(
+        self,
+        query: str,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> PlaceLocation: ...
 
     def get_truck_routes(
         self,
@@ -154,12 +175,19 @@ class HereRoutingProvider:
 
         return resp.json()
 
-    def autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]:
+    def autocomplete(
+        self,
+        query: str,
+        limit: int = 6,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> list[PlaceSuggestion]:
+        at_param = f"{bias_lat:.5f},{bias_lng:.5f}" if bias_lat is not None and bias_lng is not None else DEFAULT_AT_CENTER
         data = self._get_json(
             self.AUTOSUGGEST_URL,
             {
                 "q": query,
-                "at": DEFAULT_AT_CENTER,
+                "at": at_param,
                 "limit": limit,
             },
         )
@@ -170,6 +198,8 @@ class HereRoutingProvider:
                 continue
             title = item.get("title", "")
             address_label = (item.get("address") or {}).get("label") or title
+            result_type = str(item.get("resultType") or "place")
+            is_broad = result_type in ("administrativeArea", "country", "state", "county")
             suggestions.append(
                 PlaceSuggestion(
                     id=str(item.get("id") or f"{pos['lat']},{pos['lng']}"),
@@ -177,27 +207,50 @@ class HereRoutingProvider:
                     label=address_label,
                     lat=float(pos["lat"]),
                     lng=float(pos["lng"]),
+                    place_type=result_type,
+                    is_broad_region=is_broad,
+                    confidence="low" if is_broad else "high",
                 )
             )
         return suggestions
 
-    def geocode(self, query: str) -> PlaceLocation:
-        data = self._get_json(
-            self.GEOCODE_URL,
-            {
-                "q": query,
-                "limit": 1,
-            },
-        )
+    def geocode(
+        self,
+        query: str,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> PlaceLocation:
+        params: dict[str, Any] = {"q": query, "limit": 5}
+        if bias_lat is not None and bias_lng is not None:
+            params["at"] = f"{bias_lat:.5f},{bias_lng:.5f}"
+        data = self._get_json(self.GEOCODE_URL, params)
         items = data.get("items", [])
         if not items:
             raise GeocodingNotFoundError(f"Could not find location for '{query}'.")
-        top = items[0]
+        # Prefer specific localities/addresses over broad administrative regions
+        preferred = sorted(
+            items,
+            key=lambda it: (
+                1 if str(it.get("resultType") or "") in ("administrativeArea", "country") else 0
+            ),
+        )
+        top = preferred[0]
         pos = top.get("position") or {}
         if "lat" not in pos or "lng" not in pos:
             raise GeocodingNotFoundError(f"Location '{query}' returned no coordinates.")
         label = (top.get("address") or {}).get("label") or top.get("title") or query
-        return PlaceLocation(label=label, lat=float(pos["lat"]), lng=float(pos["lng"]))
+        result_type = str(top.get("resultType") or "place")
+        query_score = float(((top.get("scoring") or {}).get("queryScore")) or 1.0)
+        is_broad = result_type in ("administrativeArea", "country")
+        confidence = "low" if (is_broad or query_score < 0.6) else ("medium" if query_score < 0.85 else "high")
+        return PlaceLocation(
+            label=label,
+            lat=float(pos["lat"]),
+            lng=float(pos["lng"]),
+            place_type=result_type,
+            is_broad_region=is_broad,
+            confidence=confidence,
+        )
 
     def _request_routes(
         self,
@@ -358,13 +411,19 @@ class OsrmPhotonRoutingProvider:
     PHOTON_URL = "https://photon.komoot.io/api"
     OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
 
+    _BROAD_TYPES = frozenset({"state", "region", "country", "county", "province", "administrative"})
+    _CITY_TYPES = frozenset({"city", "town", "village", "municipality", "borough", "suburb", "locality"})
+    _ADDRESS_TYPES = frozenset({"house", "street", "building", "address"})
+
     def __init__(
         self,
         http_client: httpx.Client | None = None,
         timeout_seconds: float = 15.0,
+        fallback_max_mph: float = 55.0,
     ) -> None:
         self._external_client = http_client
         self._timeout = timeout_seconds
+        self._fallback_max_mph = max(10.0, float(fallback_max_mph))
 
     def _get_json(self, url: str, params: dict[str, Any]) -> dict[str, Any]:
         headers = {"User-Agent": "WeatherRoute/1.0 (https://github.com/Ishakarnawat/weather-aware-truck-routing)"}
@@ -393,7 +452,6 @@ class OsrmPhotonRoutingProvider:
             for k in ("name", "city", "state", "country")
             if props.get(k)
         ]
-        # Deduplicate consecutive identical parts
         deduped: list[str] = []
         for p in parts:
             if not deduped or deduped[-1].lower() != p.lower():
@@ -402,9 +460,32 @@ class OsrmPhotonRoutingProvider:
         title = name or deduped[0] if deduped else label
         return title, label
 
-    def autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]:
-        data = self._get_json(self.PHOTON_URL, {"q": query, "limit": limit, "lang": "en"})
-        suggestions: list[PlaceSuggestion] = []
+    @classmethod
+    def _classify_photon_type(cls, props: dict[str, Any]) -> tuple[str, bool, str, int]:
+        raw_type = str(props.get("type") or props.get("osm_value") or "place").lower()
+        is_broad = raw_type in cls._BROAD_TYPES
+        if raw_type in cls._ADDRESS_TYPES:
+            return raw_type, False, "high", 0
+        if raw_type in cls._CITY_TYPES:
+            return raw_type, False, "high", 1
+        if not is_broad:
+            return raw_type, False, "medium", 2
+        return raw_type, True, "low", 3
+
+    def autocomplete(
+        self,
+        query: str,
+        limit: int = 6,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> list[PlaceSuggestion]:
+        params: dict[str, Any] = {"q": query, "limit": max(limit, 10), "lang": "en"}
+        if bias_lat is not None and bias_lng is not None:
+            params["lat"] = bias_lat
+            params["lon"] = bias_lng
+
+        data = self._get_json(self.PHOTON_URL, params)
+        ranked: list[tuple[int, int, PlaceSuggestion]] = []
         for idx, feat in enumerate(data.get("features", [])):
             coords = (feat.get("geometry") or {}).get("coordinates") or []
             if len(coords) < 2:
@@ -412,24 +493,45 @@ class OsrmPhotonRoutingProvider:
             lng, lat = float(coords[0]), float(coords[1])
             props = feat.get("properties") or {}
             title, label = self._format_photon_label(props)
+            place_type, is_broad, confidence, priority = self._classify_photon_type(props)
             osm_id = props.get("osm_id") or idx
-            suggestions.append(
-                PlaceSuggestion(
-                    id=f"osm:{osm_id}:{idx}",
-                    title=title,
-                    label=label,
-                    lat=lat,
-                    lng=lng,
+            ranked.append(
+                (
+                    priority,
+                    idx,
+                    PlaceSuggestion(
+                        id=f"osm:{osm_id}:{idx}",
+                        title=title,
+                        label=label,
+                        lat=lat,
+                        lng=lng,
+                        place_type=place_type,
+                        is_broad_region=is_broad,
+                        confidence=confidence,
+                    ),
                 )
             )
-        return suggestions
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in ranked[:limit]]
 
-    def geocode(self, query: str) -> PlaceLocation:
-        suggestions = self.autocomplete(query=query, limit=1)
+    def geocode(
+        self,
+        query: str,
+        bias_lat: float | None = None,
+        bias_lng: float | None = None,
+    ) -> PlaceLocation:
+        suggestions = self.autocomplete(query=query, limit=6, bias_lat=bias_lat, bias_lng=bias_lng)
         if not suggestions:
             raise GeocodingNotFoundError(f"Could not find location for '{query}'.")
         top = suggestions[0]
-        return PlaceLocation(label=top.label, lat=top.lat, lng=top.lng)
+        return PlaceLocation(
+            label=top.label,
+            lat=top.lat,
+            lng=top.lng,
+            place_type=top.place_type,
+            is_broad_region=top.is_broad_region,
+            confidence=top.confidence,
+        )
 
     def _request_osrm(
         self,
@@ -451,33 +553,50 @@ class OsrmPhotonRoutingProvider:
             return []
         return list(data.get("routes", []))
 
-    @staticmethod
-    def _parse_osrm_route(route_obj: dict[str, Any], index: int) -> RawRoute | None:
+    def _parse_osrm_route(self, route_obj: dict[str, Any], index: int) -> RawRoute | None:
         raw_coords = (route_obj.get("geometry") or {}).get("coordinates") or []
         if len(raw_coords) < 2:
             return None
         coords = [(float(pt[1]), float(pt[0])) for pt in raw_coords]
         distance_meters = int(round(float(route_obj.get("distance", 0))))
-        duration_seconds = int(round(float(route_obj.get("duration", 0))))
+        raw_duration_seconds = int(round(float(route_obj.get("duration", 0))))
 
-        # Build step-level spans by matching step distances to cumulative polyline offsets
+        # Compute cumulative distance in meters along the SAME decoded geometry
+        geo_cum_miles = cumulative_distances_miles(coords)
+        geo_total_meters = geo_cum_miles[-1] * METERS_PER_MILE
+        scale = (distance_meters / geo_total_meters) if (distance_meters > 0 and geo_total_meters > 1e-6) else 1.0
+        cum_dist_meters = [d * METERS_PER_MILE * scale for d in geo_cum_miles]
+
         spans: list[dict[str, Any]] = []
         legs = route_obj.get("legs") or []
         steps = [step for leg in legs for step in (leg.get("steps") or [])]
+        capped_total_duration = 0.0
+
         if steps and len(coords) >= 2:
-            total_step_dist = sum(float(s.get("distance", 0)) for s in steps)
-            if total_step_dist > 0:
-                cum = 0.0
-                for step in steps:
-                    offset = min(len(coords) - 1, round((cum / total_step_dist) * (len(coords) - 1)))
-                    spans.append(
-                        {
-                            "offset": offset,
-                            "duration": float(step.get("duration", 0)),
-                            "length": float(step.get("distance", 0)),
-                        }
-                    )
-                    cum += float(step.get("distance", 0))
+            cum_step_miles = 0.0
+            for step in steps:
+                step_dist_m = max(0.0, float(step.get("distance", 0)))
+                raw_step_dur_s = max(0.0, float(step.get("duration", 0)))
+                step_miles = step_dist_m / METERS_PER_MILE
+                min_truck_dur_s = (step_miles / self._fallback_max_mph) * 3600.0
+                capped_step_dur_s = max(raw_step_dur_s, min_truck_dur_s)
+
+                spans.append(
+                    {
+                        "start_miles": cum_step_miles,
+                        "end_miles": cum_step_miles + step_miles,
+                        "duration": capped_step_dur_s,
+                        "length": step_dist_m,
+                    }
+                )
+                cum_step_miles += step_miles
+                capped_total_duration += capped_step_dur_s
+
+            duration_seconds = max(raw_duration_seconds, round(capped_total_duration))
+        else:
+            total_miles = distance_meters / METERS_PER_MILE
+            min_total_dur = (total_miles / self._fallback_max_mph) * 3600.0
+            duration_seconds = max(raw_duration_seconds, round(min_total_dur))
 
         return RawRoute(
             route_id=f"route-{index + 1}",
@@ -543,12 +662,17 @@ class OsrmPhotonRoutingProvider:
             )
 
         fewer_reason = (
-            "Using OpenStreetMap (OSRM + Photon) routing because HERE_API_KEY is not configured; "
-            "commercial truck weight/bridge restrictions are not enforced."
+            f"Using OpenStreetMap (OSRM + Photon) car routing capped at {self._fallback_max_mph:.0f} mph "
+            "because HERE_API_KEY is not configured; truck weight/bridge restrictions are not enforced."
         )
         if len(accepted) < 3:
             fewer_reason += (
                 f" Only {len(accepted)} distinct non-backtracking route(s) exist between these locations."
             )
 
-        return RouteFetchResult(routes=accepted, fewer_routes_reason=fewer_reason)
+        return RouteFetchResult(
+            routes=accepted,
+            fewer_routes_reason=fewer_reason,
+            routing_mode="osrm_car_fallback",
+            duration_label="estimated, car routing",
+        )

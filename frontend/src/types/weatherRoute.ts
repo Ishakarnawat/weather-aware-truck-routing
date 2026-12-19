@@ -12,6 +12,18 @@ export interface PlaceSuggestion {
   label: string;
   lat: number;
   lng: number;
+  place_type?: string;
+  is_broad_region?: boolean;
+  confidence?: string;
+}
+
+export interface ResolvedPlace {
+  label: string;
+  lat: number;
+  lng: number;
+  place_type?: string;
+  is_broad_region?: boolean;
+  confidence?: string;
 }
 
 export interface CheckpointWeather {
@@ -28,8 +40,14 @@ export interface Checkpoint {
   lng: number;
   mile_marker: number;
   eta_utc: string;
+  eta_local_iso?: string;
+  timezone_name?: string;
+  timezone_abbr?: string;
   elapsed_seconds: number;
   eta_source: 'spans' | 'interpolated';
+  implied_speed_mph?: number | null;
+  eta_plausible?: boolean;
+  eta_warning?: string | null;
   weather: CheckpointWeather;
   risk_level: RiskLevel;
   risk_reason: string;
@@ -42,6 +60,8 @@ export interface RouteOption {
   distance_miles: number;
   duration_seconds: number;
   eta_utc: string;
+  eta_local_iso?: string;
+  timezone_abbr?: string;
   geometry: [number, number][]; // [lng, lat]
   miles_by_risk: Record<RiskLevel, number>;
   average_risk: number | null;
@@ -60,14 +80,20 @@ export interface RecommendationSummary {
 }
 
 export interface PlanResponse {
-  origin: { label: string; lat: number; lng: number };
-  destination: { label: string; lat: number; lng: number };
+  origin: ResolvedPlace;
+  destination: ResolvedPlace;
   departure_time: string;
+  departure_local_iso?: string;
+  origin_timezone?: string;
+  origin_timezone_abbr?: string;
   load_weight_lb: number;
   empty_truck_weight_lb: number;
   gross_weight_lb: number;
   sampling_interval_miles: number;
   rest_breaks_modeled: boolean;
+  routing_mode?: 'here_truck' | 'osrm_car_fallback';
+  duration_label?: string;
+  fixture_mode?: string | null;
   fewer_routes_reason: string | null;
   recommendation: RecommendationSummary;
   routes: RouteOption[];
@@ -81,6 +107,7 @@ export interface PlanRequestPayload {
   destination_lat?: number;
   destination_lng?: number;
   departure_time: string;
+  departure_is_origin_local?: boolean;
   load_weight_lb: number;
   sampling_interval_miles: 10 | 25 | 50;
 }

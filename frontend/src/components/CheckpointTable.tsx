@@ -1,4 +1,4 @@
-import { formatEtaUtc } from '../lib/riskColors';
+import { formatLocalWallIso } from '../lib/riskColors';
 import type { RouteOption } from '../types/weatherRoute';
 import { RiskBadge } from './RiskBadge';
 
@@ -38,7 +38,12 @@ export function CheckpointTable({ route }: CheckpointTableProps) {
                   {cp.mile_marker.toFixed(1)} mi
                 </td>
                 <td className="px-3 py-2 whitespace-nowrap text-slate-700">
-                  {formatEtaUtc(cp.eta_utc)}
+                  <div>{formatLocalWallIso(cp.eta_local_iso, cp.timezone_abbr, cp.eta_utc)}</div>
+                  {cp.eta_plausible === false && cp.eta_warning && (
+                    <div className="text-[10px] text-amber-700 font-medium" title={cp.eta_warning}>
+                      ⚠ ETA speed warning
+                    </div>
+                  )}
                 </td>
                 <td className="px-3 py-2 whitespace-nowrap">
                   {cp.weather.wind_mph !== null ? `${cp.weather.wind_mph} mph` : 'N/A'}

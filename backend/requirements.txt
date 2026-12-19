@@ -4,5 +4,6 @@ django-cors-headers>=4.6,<5.0
 httpx>=0.28,<1.0
 gunicorn>=23.0,<24.0
 python-dotenv>=1.0,<2.0
+timezonefinder>=6.5
 pytest>=8.3,<9.0
 pytest-django>=4.9,<5.0

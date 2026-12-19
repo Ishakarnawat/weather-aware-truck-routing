@@ -86,3 +86,7 @@ REST_FRAMEWORK = {
 HERE_API_KEY = os.environ.get("HERE_API_KEY", "").strip()
 ROUTING_PROVIDER = os.environ.get("ROUTING_PROVIDER", "auto").strip().lower()
 EMPTY_TRUCK_WEIGHT_LB = int(os.environ.get("EMPTY_TRUCK_WEIGHT_LB", "35000"))
+FALLBACK_TRUCK_MAX_MPH = float(os.environ.get("FALLBACK_TRUCK_MAX_MPH", "55"))
+MAX_PLAUSIBLE_SPEED_MPH = float(os.environ.get("MAX_PLAUSIBLE_SPEED_MPH", "75"))
+# Dev-only fixture replay switch (never active when DEBUG=False)
+WEATHER_FIXTURE = os.environ.get("WEATHER_FIXTURE", "").strip() if DEBUG else ""

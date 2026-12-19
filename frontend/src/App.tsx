@@ -4,9 +4,11 @@ import {
   AlertTriangle,
   CheckCircle2,
   Compass,
+  FlaskConical,
   Info,
   ShieldAlert,
   Truck,
+  X,
 } from 'lucide-react';
 import { CheckpointTable } from './components/CheckpointTable';
 import { ComparisonTable } from './components/ComparisonTable';
@@ -35,6 +37,7 @@ export function App() {
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [heatmapHour, setHeatmapHour] = useState(0);
   const [heatmapPlaying, setHeatmapPlaying] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -125,6 +128,12 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2 text-xs shrink-0">
+          {planData?.fixture_mode && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-200 border border-amber-400/40 font-semibold">
+              <FlaskConical className="w-3.5 h-3.5" />
+              FIXTURE DATA ({planData.fixture_mode})
+            </span>
+          )}
           {health.status === 'loading' && (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-700/80 text-slate-200">
               <Activity className="w-3.5 h-3.5 animate-pulse" />
@@ -151,7 +160,12 @@ export function App() {
 
       <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
         <aside className="space-y-4">
-          <RouteForm loading={loadingPlan} onSubmit={handlePlanSubmit} />
+          <RouteForm
+            loading={loadingPlan}
+            onSubmit={handlePlanSubmit}
+            resolvedOrigin={planData?.origin ?? null}
+            resolvedDestination={planData?.destination ?? null}
+          />
 
           {planError && (
             <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-3.5 text-xs flex items-start gap-2.5 shadow-xs">
@@ -185,10 +199,20 @@ export function App() {
                 </p>
               </div>
 
-              {planData.fewer_routes_reason && (
-                <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 text-xs flex items-start gap-2">
-                  <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                  <span>{planData.fewer_routes_reason}</span>
+              {planData.fewer_routes_reason && !bannerDismissed && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2 text-xs flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <span>{planData.fewer_routes_reason}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss notice"
+                    onClick={() => setBannerDismissed(true)}
+                    className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               )}
 
@@ -198,7 +222,7 @@ export function App() {
                     Route Options ({planData.routes.length})
                   </h2>
                   <span className="text-[11px] text-slate-500">
-                    Gross: {planData.gross_weight_lb.toLocaleString()} lb
+                    {planData.duration_label ?? 'truck routing'} · Gross: {planData.gross_weight_lb.toLocaleString()} lb
                   </span>
                 </div>
                 {planData.routes.map((route) => (

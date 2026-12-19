@@ -6,6 +6,8 @@ import { PlaceAutocompleteInput } from './PlaceAutocompleteInput';
 interface RouteFormProps {
   loading: boolean;
   onSubmit: (payload: PlanRequestPayload) => void;
+  resolvedOrigin?: { label: string; lat: number; lng: number; is_broad_region?: boolean; place_type?: string } | null;
+  resolvedDestination?: { label: string; lat: number; lng: number; is_broad_region?: boolean; place_type?: string } | null;
 }
 
 function getDefaultDepartureLocal(): string {
@@ -15,7 +17,12 @@ function getDefaultDepartureLocal(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function RouteForm({ loading, onSubmit }: RouteFormProps) {
+export function RouteForm({
+  loading,
+  onSubmit,
+  resolvedOrigin,
+  resolvedDestination,
+}: RouteFormProps) {
   const [origin, setOrigin] = useState('');
   const [originCoords, setOriginCoords] = useState<{ lat: number; lng: number } | undefined>();
   const [destination, setDestination] = useState('');
@@ -61,7 +68,8 @@ export function RouteForm({ loading, onSubmit }: RouteFormProps) {
       destination: destination.trim(),
       ...(originCoords ? { origin_lat: originCoords.lat, origin_lng: originCoords.lng } : {}),
       ...(destCoords ? { destination_lat: destCoords.lat, destination_lng: destCoords.lng } : {}),
-      departure_time: depDate.toISOString(),
+      departure_time: `${departureLocal}:00`,
+      departure_is_origin_local: true,
       load_weight_lb: weightNum,
       sampling_interval_miles: intervalMiles,
     });
@@ -88,6 +96,18 @@ export function RouteForm({ loading, onSubmit }: RouteFormProps) {
           setOriginCoords(coords);
         }}
       />
+      {resolvedOrigin && (
+        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 -mt-2 px-1">
+          <span className="truncate">
+            Resolved: {resolvedOrigin.label} ({resolvedOrigin.lat.toFixed(3)}, {resolvedOrigin.lng.toFixed(3)})
+          </span>
+          {resolvedOrigin.is_broad_region && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+              Broad region — enter a city
+            </span>
+          )}
+        </div>
+      )}
 
       <PlaceAutocompleteInput
         id="destination-input"
@@ -100,11 +120,23 @@ export function RouteForm({ loading, onSubmit }: RouteFormProps) {
           setDestCoords(coords);
         }}
       />
+      {resolvedDestination && (
+        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 -mt-2 px-1">
+          <span className="truncate">
+            Resolved: {resolvedDestination.label} ({resolvedDestination.lat.toFixed(3)}, {resolvedDestination.lng.toFixed(3)})
+          </span>
+          {resolvedDestination.is_broad_region && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
+              Broad region — enter a city
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
           <label htmlFor="departure-input" className="block text-xs font-semibold text-[#102A43] mb-1">
-            Departure (Local)
+            Departure (Origin Local)
           </label>
           <div className="relative">
             <CalendarClock className="w-4 h-4 text-[#087F8C] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />

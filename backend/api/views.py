@@ -29,7 +29,9 @@ from .services.routing_provider import (
     ProviderError,
     RoutingProvider,
 )
+from .services.tz import format_local_eta, get_timezone_name, interpret_in_timezone
 from .services.weather import OpenMeteoClient, WeatherProviderError
+from .services.weather_fixtures import create_fixture_weather_client
 
 _WEATHER_CLIENT = OpenMeteoClient()
 
@@ -40,11 +42,13 @@ def get_routing_provider() -> RoutingProvider:
         settings.ROUTING_PROVIDER == "auto" and settings.HERE_API_KEY
     ):
         return HereRoutingProvider(api_key=settings.HERE_API_KEY)
-    return OsrmPhotonRoutingProvider()
+    return OsrmPhotonRoutingProvider(fallback_max_mph=settings.FALLBACK_TRUCK_MAX_MPH)
 
 
 def get_weather_client() -> OpenMeteoClient:
-    """Return shared Open-Meteo client with 30-minute in-memory cache."""
+    """Return shared Open-Meteo client, or dev-only fixture client when DEBUG & WEATHER_FIXTURE are set."""
+    if settings.DEBUG and settings.WEATHER_FIXTURE:
+        return create_fixture_weather_client(settings.WEATHER_FIXTURE)
     return _WEATHER_CLIENT
 
 
@@ -56,6 +60,8 @@ def health(request: Request) -> Response:
             "status": "ok",
             "service": "weatherroute-api",
             "here_configured": bool(settings.HERE_API_KEY),
+            "routing_mode": "here_truck" if settings.HERE_API_KEY else "osrm_car_fallback",
+            "fixture_mode": settings.WEATHER_FIXTURE if (settings.DEBUG and settings.WEATHER_FIXTURE) else None,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     )
@@ -71,9 +77,19 @@ def autocomplete(request: Request) -> Response:
             status=400,
         )
 
+    bias_lat_raw = request.query_params.get("bias_lat")
+    bias_lng_raw = request.query_params.get("bias_lng")
+    bias_lat = float(bias_lat_raw) if bias_lat_raw is not None else None
+    bias_lng = float(bias_lng_raw) if bias_lng_raw is not None else None
+
     provider = get_routing_provider()
     try:
-        suggestions = provider.autocomplete(query=query, limit=6)
+        suggestions = provider.autocomplete(
+            query=query,
+            limit=6,
+            bias_lat=bias_lat,
+            bias_lng=bias_lng,
+        )
     except ProviderError as exc:
         return Response({"error": str(exc)}, status=exc.status_code)
 
@@ -87,6 +103,9 @@ def autocomplete(request: Request) -> Response:
                     "label": s.label,
                     "lat": s.lat,
                     "lng": s.lng,
+                    "place_type": getattr(s, "place_type", "place"),
+                    "is_broad_region": getattr(s, "is_broad_region", False),
+                    "confidence": getattr(s, "confidence", "high"),
                 }
                 for s in suggestions
             ],
@@ -105,7 +124,6 @@ def plan_route(request: Request) -> Response:
         )
 
     data = serializer.validated_data
-    departure_time: datetime = data["departure_time"]
     load_weight_lb: float = float(data["load_weight_lb"])
     interval_miles: int = int(data["sampling_interval_miles"])
     empty_truck_lb: int = settings.EMPTY_TRUCK_WEIGHT_LB
@@ -131,7 +149,30 @@ def plan_route(request: Request) -> Response:
                 lng=float(data["destination_lng"]),
             )
         else:
-            dest_loc = routing_provider.geocode(data["destination"])
+            dest_loc = routing_provider.geocode(
+                data["destination"],
+                bias_lat=origin_loc.lat,
+                bias_lng=origin_loc.lng,
+            )
+
+        origin_tz = get_timezone_name(origin_loc.lat, origin_loc.lng)
+        departure_time = interpret_in_timezone(
+            data["departure_time"],
+            origin_tz,
+            force_tz=bool(data.get("departure_is_origin_local")),
+        )
+        now_utc = datetime.now(timezone.utc)
+        if departure_time < now_utc - timedelta(minutes=5):
+            return Response({"error": "Departure time must not be in the past."}, status=400)
+        if departure_time > now_utc + timedelta(hours=FORECAST_WINDOW_HOURS):
+            return Response(
+                {
+                    "error": (
+                        f"Departure time must be within the {FORECAST_WINDOW_HOURS}-hour (7-day) forecast window."
+                    )
+                },
+                status=400,
+            )
 
         route_result = routing_provider.get_truck_routes(
             origin=(origin_loc.lat, origin_loc.lng),
@@ -142,7 +183,6 @@ def plan_route(request: Request) -> Response:
     except ProviderError as exc:
         return Response({"error": str(exc)}, status=exc.status_code)
 
-    # Ensure trip duration fits inside the 7-day forecast window
     forecast_limit = datetime.now(timezone.utc) + timedelta(hours=FORECAST_WINDOW_HOURS)
     for raw_route in route_result.routes:
         arrival_utc = departure_time + timedelta(seconds=raw_route.duration_seconds)
@@ -157,7 +197,6 @@ def plan_route(request: Request) -> Response:
                 status=400,
             )
 
-    # Sample checkpoints along each route
     sampled_by_route = []
     all_coords: list[tuple[float, float]] = []
     for raw_route in route_result.routes:
@@ -168,6 +207,7 @@ def plan_route(request: Request) -> Response:
             total_duration_seconds=raw_route.duration_seconds,
             departure_time=departure_time,
             interval_miles=interval_miles,
+            max_plausible_speed_mph=settings.MAX_PLAUSIBLE_SPEED_MPH,
         )
         sampled_by_route.append((raw_route, cps))
         for cp in cps:
@@ -225,8 +265,14 @@ def plan_route(request: Request) -> Response:
                     "lng": cp.lng,
                     "mile_marker": cp.mile_marker,
                     "eta_utc": cp.eta_utc.isoformat(),
+                    "eta_local_iso": cp.eta_local_iso,
+                    "timezone_name": cp.timezone_name,
+                    "timezone_abbr": cp.timezone_abbr,
                     "elapsed_seconds": cp.elapsed_seconds,
                     "eta_source": cp.eta_source,
+                    "implied_speed_mph": cp.implied_speed_mph,
+                    "eta_plausible": cp.eta_plausible,
+                    "eta_warning": cp.eta_warning,
                     "weather": weather_dict,
                     "risk_level": assessment.level.value,
                     "risk_reason": assessment.reason,
@@ -249,17 +295,21 @@ def plan_route(request: Request) -> Response:
     rec = recommend_routes(eval_inputs)
     summary_by_id = {s.route_id: s for s in rec.routes}
 
+    dest_tz = get_timezone_name(dest_loc.lat, dest_loc.lng)
     routes_payload = []
     for raw_route, _ in sampled_by_route:
         summary = summary_by_id[raw_route.route_id]
-        eta_utc = (departure_time + timedelta(seconds=raw_route.duration_seconds)).isoformat()
+        eta_dt = departure_time + timedelta(seconds=raw_route.duration_seconds)
+        eta_local_iso, eta_tz_abbr = format_local_eta(eta_dt, dest_tz)
         routes_payload.append(
             {
                 "route_id": raw_route.route_id,
                 "name": raw_route.name,
                 "distance_miles": summary.distance_miles,
                 "duration_seconds": summary.duration_seconds,
-                "eta_utc": eta_utc,
+                "eta_utc": eta_dt.isoformat(),
+                "eta_local_iso": eta_local_iso,
+                "timezone_abbr": eta_tz_abbr,
                 "geometry": [[round(lng, 5), round(lat, 5)] for lat, lng in raw_route.coords],
                 "miles_by_risk": summary.miles_by_risk,
                 "average_risk": summary.average_risk,
@@ -271,24 +321,39 @@ def plan_route(request: Request) -> Response:
             }
         )
 
+    dep_local_iso, dep_tz_abbr = format_local_eta(departure_time, origin_tz)
+    fixture_active = settings.WEATHER_FIXTURE if (settings.DEBUG and settings.WEATHER_FIXTURE) else None
+
     return Response(
         {
             "origin": {
                 "label": origin_loc.label,
                 "lat": origin_loc.lat,
                 "lng": origin_loc.lng,
+                "place_type": origin_loc.place_type,
+                "is_broad_region": origin_loc.is_broad_region,
+                "confidence": origin_loc.confidence,
             },
             "destination": {
                 "label": dest_loc.label,
                 "lat": dest_loc.lat,
                 "lng": dest_loc.lng,
+                "place_type": dest_loc.place_type,
+                "is_broad_region": dest_loc.is_broad_region,
+                "confidence": dest_loc.confidence,
             },
             "departure_time": departure_time.isoformat(),
+            "departure_local_iso": dep_local_iso,
+            "origin_timezone": origin_tz,
+            "origin_timezone_abbr": dep_tz_abbr,
             "load_weight_lb": load_weight_lb,
             "empty_truck_weight_lb": empty_truck_lb,
             "gross_weight_lb": gross_weight_lb,
             "sampling_interval_miles": interval_miles,
             "rest_breaks_modeled": False,
+            "routing_mode": route_result.routing_mode,
+            "duration_label": route_result.duration_label,
+            "fixture_mode": fixture_active,
             "fewer_routes_reason": route_result.fewer_routes_reason,
             "recommendation": {
                 "recommended_route_id": rec.recommended_route_id,

@@ -8,19 +8,28 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from .geo import METERS_PER_MILE, cumulative_distances_miles
+from .tz import format_local_eta, get_timezone_name
+
+DEFAULT_MAX_PLAUSIBLE_SPEED_MPH = 75.0
 
 
 @dataclass(frozen=True)
 class SampledCheckpoint:
-    """A geographic checkpoint along a route with its mile marker and ETA."""
+    """A geographic checkpoint along a route with its mile marker, UTC ETA, and local ETA."""
 
     index: int
     lat: float
     lng: float
     mile_marker: float
     eta_utc: datetime
+    eta_local_iso: str
+    timezone_name: str
+    timezone_abbr: str
     elapsed_seconds: int
     eta_source: str  # "spans" or "interpolated"
+    implied_speed_mph: float | None = None
+    eta_plausible: bool = True
+    eta_warning: str | None = None
 
 
 def _build_vertex_durations(
@@ -29,12 +38,46 @@ def _build_vertex_durations(
     spans: Sequence[dict[str, Any]],
     total_duration_seconds: int,
 ) -> tuple[list[float], str]:
-    """Compute cumulative elapsed seconds at each polyline vertex."""
+    """Compute strictly non-decreasing cumulative elapsed seconds at each polyline vertex."""
     n = len(coords)
     if n == 0:
         return [], "interpolated"
     if n == 1:
         return [0.0], "spans" if spans else "interpolated"
+
+    # Prefer exact distance-based spans (from OSRM steps) to avoid vertex-snapping error
+    dist_spans = [
+        s for s in spans
+        if isinstance(s.get("start_miles"), (int, float))
+        and isinstance(s.get("end_miles"), (int, float))
+        and isinstance(s.get("duration"), (int, float))
+    ]
+    if dist_spans:
+        total_span_miles = max(1e-9, float(dist_spans[-1]["end_miles"]))
+        total_route_miles = max(1e-9, cum_dist[-1])
+        scale = total_route_miles / total_span_miles
+
+        breakpoints_mi: list[float] = [0.0]
+        breakpoints_sec: list[float] = [0.0]
+        running = 0.0
+        for s in dist_spans:
+            running += max(0.0, float(s["duration"]))
+            breakpoints_mi.append(float(s["end_miles"]) * scale)
+            breakpoints_sec.append(running)
+
+        cum_time: list[float] = []
+        for d in cum_dist:
+            if d <= 0.0:
+                cum_time.append(0.0)
+            elif d >= breakpoints_mi[-1]:
+                cum_time.append(breakpoints_sec[-1])
+            else:
+                pos = bisect_right(breakpoints_mi, d)
+                i = max(0, min(len(breakpoints_mi) - 2, pos - 1))
+                seg_m = breakpoints_mi[i + 1] - breakpoints_mi[i]
+                frac = ((d - breakpoints_mi[i]) / seg_m) if seg_m > 1e-9 else 0.0
+                cum_time.append(breakpoints_sec[i] + frac * (breakpoints_sec[i + 1] - breakpoints_sec[i]))
+        return cum_time, "spans"
 
     valid_spans = [
         s for s in spans
@@ -43,6 +86,7 @@ def _build_vertex_durations(
     if valid_spans:
         cum_time = [0.0] * n
         valid_spans.sort(key=lambda s: s["offset"])
+        running_time = 0.0
         for idx, span in enumerate(valid_spans):
             start_i = max(0, min(n - 1, span["offset"]))
             end_i = (
@@ -50,12 +94,16 @@ def _build_vertex_durations(
                 if idx + 1 < len(valid_spans)
                 else n - 1
             )
-            span_dur = float(span["duration"])
-            base_time = cum_time[start_i]
+            span_dur = max(0.0, float(span["duration"]))
+            if cum_time[start_i] < running_time:
+                cum_time[start_i] = running_time
+
             if end_i <= start_i:
-                cum_time[start_i] = base_time + span_dur
+                running_time += span_dur
+                cum_time[start_i] = running_time
                 continue
 
+            base_time = running_time
             span_dist = cum_dist[end_i] - cum_dist[start_i]
             vertex_count = end_i - start_i
             for v in range(start_i + 1, end_i + 1):
@@ -64,6 +112,12 @@ def _build_vertex_durations(
                 else:
                     frac = (v - start_i) / vertex_count
                 cum_time[v] = base_time + frac * span_dur
+            running_time = base_time + span_dur
+
+        # Ensure monotonicity across any skipped vertices
+        for v in range(1, n):
+            if cum_time[v] < cum_time[v - 1]:
+                cum_time[v] = cum_time[v - 1]
         return cum_time, "spans"
 
     # Fallback: interpolate by distance
@@ -82,6 +136,7 @@ def sample_route_checkpoints(
     total_duration_seconds: int,
     departure_time: datetime,
     interval_miles: int = 25,
+    max_plausible_speed_mph: float = DEFAULT_MAX_PLAUSIBLE_SPEED_MPH,
 ) -> list[SampledCheckpoint]:
     """Sample checkpoints every N miles along real geometry, always including origin & destination."""
     if not coords:
@@ -115,12 +170,13 @@ def sample_route_checkpoints(
         while current < total_miles - 0.5:
             targets.append(current)
             current += float(interval_miles)
-    if total_miles > 0.01:
-        targets.append(total_miles)
-    elif len(coords) > 1:
+    if total_miles > 0.01 or len(coords) > 1:
         targets.append(total_miles)
 
     checkpoints: list[SampledCheckpoint] = []
+    prev_mile = 0.0
+    prev_elapsed = 0
+
     for idx, target_mi in enumerate(targets):
         if target_mi <= 0.0 or len(coords) == 1:
             lat, lng = coords[0]
@@ -138,16 +194,49 @@ def sample_route_checkpoints(
             elapsed = cum_time[i] + t * (cum_time[i + 1] - cum_time[i])
 
         elapsed_int = max(0, round(elapsed))
+        # Guarantee strictly increasing elapsed seconds for distinct mile markers
+        if idx > 0 and target_mi > prev_mile and elapsed_int <= prev_elapsed:
+            elapsed_int = prev_elapsed + 1
+
+        mile_rounded = round(target_mi, 2)
+        implied_speed: float | None = None
+        eta_plausible = True
+        eta_warning: str | None = None
+
+        if idx > 0:
+            delta_mi = mile_rounded - prev_mile
+            delta_sec = elapsed_int - prev_elapsed
+            if delta_mi > 0.5 and delta_sec > 0:
+                implied_speed = round(delta_mi / (delta_sec / 3600.0), 1)
+                if implied_speed > max_plausible_speed_mph:
+                    eta_plausible = False
+                    eta_warning = (
+                        f"Implied segment speed ({implied_speed:.0f} mph) exceeds "
+                        f"{max_plausible_speed_mph:.0f} mph plausibility ceiling."
+                    )
+
+        eta_utc = dep_utc + timedelta(seconds=elapsed_int)
+        tz_name = get_timezone_name(lat, lng)
+        eta_local_iso, tz_abbr = format_local_eta(eta_utc, tz_name)
+
         checkpoints.append(
             SampledCheckpoint(
                 index=idx,
                 lat=round(lat, 6),
                 lng=round(lng, 6),
-                mile_marker=round(target_mi, 2),
-                eta_utc=dep_utc + timedelta(seconds=elapsed_int),
+                mile_marker=mile_rounded,
+                eta_utc=eta_utc,
+                eta_local_iso=eta_local_iso,
+                timezone_name=tz_name,
+                timezone_abbr=tz_abbr,
                 elapsed_seconds=elapsed_int,
                 eta_source=eta_source,
+                implied_speed_mph=implied_speed,
+                eta_plausible=eta_plausible,
+                eta_warning=eta_warning,
             )
         )
+        prev_mile = mile_rounded
+        prev_elapsed = elapsed_int
 
     return checkpoints
