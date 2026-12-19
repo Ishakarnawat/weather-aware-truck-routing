@@ -1,0 +1,352 @@
+"""Routing & geocoding provider interface and HERE Platform v7/v8 implementation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Protocol
+import httpx
+
+from .geo import (
+    METERS_PER_MILE,
+    compute_offset_via_points,
+    has_backtracking,
+    haversine_miles,
+    is_near_duplicate_route,
+)
+from .polyline import decode_flexible_polyline
+
+LB_TO_KG = 0.45359237
+DEFAULT_AT_CENTER = "39.8283,-98.5795"
+
+
+class ProviderError(Exception):
+    """Base error for external routing/geocoding provider failures."""
+
+    status_code: int = 502
+
+
+class MissingApiKeyError(ProviderError):
+    status_code = 503
+
+
+class ProviderTimeoutError(ProviderError):
+    status_code = 504
+
+
+class ProviderRateLimitError(ProviderError):
+    status_code = 429
+
+
+class GeocodingNotFoundError(ProviderError):
+    status_code = 400
+
+
+class NoRouteFoundError(ProviderError):
+    status_code = 422
+
+
+@dataclass(frozen=True)
+class PlaceSuggestion:
+    """Autocomplete suggestion returned to the frontend."""
+
+    id: str
+    title: str
+    label: str
+    lat: float
+    lng: float
+
+
+@dataclass(frozen=True)
+class PlaceLocation:
+    """Resolved coordinate and label for an origin/destination."""
+
+    label: str
+    lat: float
+    lng: float
+
+
+@dataclass(frozen=True)
+class RawRoute:
+    """Decoded route geometry and timing from the routing provider."""
+
+    route_id: str
+    name: str
+    coords: list[tuple[float, float]]
+    distance_meters: int
+    duration_seconds: int
+    spans: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class RouteFetchResult:
+    """Collection of up to 3 genuine truck routes plus optional explanation if < 3."""
+
+    routes: list[RawRoute]
+    fewer_routes_reason: str | None = None
+
+
+class RoutingProvider(Protocol):
+    """Provider interface for geocoding, autocomplete, and truck routing."""
+
+    def autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]: ...
+
+    def geocode(self, query: str) -> PlaceLocation: ...
+
+    def get_truck_routes(
+        self,
+        origin: tuple[float, float],
+        destination: tuple[float, float],
+        departure_time: datetime,
+        gross_weight_lb: float,
+    ) -> RouteFetchResult: ...
+
+
+class HereRoutingProvider:
+    """HERE Geocoding/Autosuggest v7 + Routing API v8 (truck mode) client."""
+
+    AUTOSUGGEST_URL = "https://autosuggest.search.hereapi.com/v1/autosuggest"
+    GEOCODE_URL = "https://geocode.search.hereapi.com/v1/geocode"
+    ROUTES_URL = "https://router.hereapi.com/v8/routes"
+
+    def __init__(
+        self,
+        api_key: str,
+        http_client: httpx.Client | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self._external_client = http_client
+        self._timeout = timeout_seconds
+
+    def _require_key(self) -> str:
+        if not self.api_key:
+            raise MissingApiKeyError(
+                "HERE_API_KEY is not configured on the server. "
+                "Add HERE_API_KEY to backend/.env (see https://platform.here.com/)."
+            )
+        return self.api_key
+
+    def _get_json(self, url: str, params: dict[str, Any] | list[tuple[str, Any]]) -> dict[str, Any]:
+        key = self._require_key()
+        if isinstance(params, list):
+            req_params = [*params, ("apiKey", key)]
+        else:
+            req_params = {**params, "apiKey": key}
+
+        try:
+            if self._external_client is not None:
+                resp = self._external_client.get(url, params=req_params, timeout=self._timeout)
+            else:
+                with httpx.Client(timeout=self._timeout) as client:
+                    resp = client.get(url, params=req_params)
+        except httpx.TimeoutException as exc:
+            raise ProviderTimeoutError("HERE API request timed out. Please try again.") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"HERE API network error: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise ProviderRateLimitError("HERE API rate limit exceeded. Please wait and retry.")
+        if resp.status_code in (401, 403):
+            raise ProviderError("HERE API key was rejected. Verify HERE_API_KEY.")
+        if resp.status_code >= 400:
+            raise ProviderError(f"HERE API returned HTTP {resp.status_code}.")
+
+        return resp.json()
+
+    def autocomplete(self, query: str, limit: int = 6) -> list[PlaceSuggestion]:
+        data = self._get_json(
+            self.AUTOSUGGEST_URL,
+            {
+                "q": query,
+                "at": DEFAULT_AT_CENTER,
+                "limit": limit,
+            },
+        )
+        suggestions: list[PlaceSuggestion] = []
+        for item in data.get("items", []):
+            pos = item.get("position")
+            if not pos or "lat" not in pos or "lng" not in pos:
+                continue
+            title = item.get("title", "")
+            address_label = (item.get("address") or {}).get("label") or title
+            suggestions.append(
+                PlaceSuggestion(
+                    id=str(item.get("id") or f"{pos['lat']},{pos['lng']}"),
+                    title=title,
+                    label=address_label,
+                    lat=float(pos["lat"]),
+                    lng=float(pos["lng"]),
+                )
+            )
+        return suggestions
+
+    def geocode(self, query: str) -> PlaceLocation:
+        data = self._get_json(
+            self.GEOCODE_URL,
+            {
+                "q": query,
+                "limit": 1,
+            },
+        )
+        items = data.get("items", [])
+        if not items:
+            raise GeocodingNotFoundError(f"Could not find location for '{query}'.")
+        top = items[0]
+        pos = top.get("position") or {}
+        if "lat" not in pos or "lng" not in pos:
+            raise GeocodingNotFoundError(f"Location '{query}' returned no coordinates.")
+        label = (top.get("address") or {}).get("label") or top.get("title") or query
+        return PlaceLocation(label=label, lat=float(pos["lat"]), lng=float(pos["lng"]))
+
+    def _request_routes(
+        self,
+        origin: tuple[float, float],
+        destination: tuple[float, float],
+        departure_iso: str,
+        gross_weight_kg: int,
+        alternatives: int = 2,
+        via: tuple[float, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        params: list[tuple[str, Any]] = [
+            ("transportMode", "truck"),
+            ("origin", f"{origin[0]},{origin[1]}"),
+            ("destination", f"{destination[0]},{destination[1]}"),
+            ("departureTime", departure_iso),
+            ("return", "polyline,summary"),
+            ("spans", "duration,length"),
+            ("vehicle[grossWeight]", gross_weight_kg),
+        ]
+        if via is not None:
+            params.append(("via", f"{via[0]},{via[1]}!passThrough=true"))
+        elif alternatives > 0:
+            params.append(("alternatives", alternatives))
+
+        data = self._get_json(self.ROUTES_URL, params)
+        return list(data.get("routes", []))
+
+    def _parse_here_route(self, route_obj: dict[str, Any], index: int) -> RawRoute | None:
+        sections = route_obj.get("sections") or []
+        if not sections:
+            return None
+
+        all_coords: list[tuple[float, float]] = []
+        combined_spans: list[dict[str, Any]] = []
+        total_distance = 0
+        total_duration = 0
+
+        for sec in sections:
+            poly = sec.get("polyline")
+            if not poly:
+                continue
+            sec_coords = decode_flexible_polyline(poly)
+            if not sec_coords:
+                continue
+            coord_offset = len(all_coords)
+            all_coords.extend(sec_coords)
+
+            summary = sec.get("summary") or {}
+            total_distance += int(summary.get("length", 0))
+            total_duration += int(summary.get("duration", 0))
+
+            for span in sec.get("spans") or []:
+                copied = dict(span)
+                if isinstance(copied.get("offset"), int):
+                    copied["offset"] = copied["offset"] + coord_offset
+                combined_spans.append(copied)
+
+        if len(all_coords) < 2:
+            return None
+
+        return RawRoute(
+            route_id=str(route_obj.get("id") or f"route-{index + 1}"),
+            name=f"Route {index + 1}",
+            coords=all_coords,
+            distance_meters=total_distance,
+            duration_seconds=total_duration,
+            spans=combined_spans,
+        )
+
+    def get_truck_routes(
+        self,
+        origin: tuple[float, float],
+        destination: tuple[float, float],
+        departure_time: datetime,
+        gross_weight_lb: float,
+    ) -> RouteFetchResult:
+        dep_utc = (
+            departure_time.replace(tzinfo=timezone.utc)
+            if departure_time.tzinfo is None
+            else departure_time.astimezone(timezone.utc)
+        )
+        departure_iso = dep_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        gross_weight_kg = max(1000, round(gross_weight_lb * LB_TO_KG))
+        direct_miles = haversine_miles(origin[0], origin[1], destination[0], destination[1])
+
+        raw_candidates: list[dict[str, Any]] = self._request_routes(
+            origin=origin,
+            destination=destination,
+            departure_iso=departure_iso,
+            gross_weight_kg=gross_weight_kg,
+            alternatives=2,
+        )
+
+        accepted: list[RawRoute] = []
+
+        def _try_accept(candidate: dict[str, Any]) -> None:
+            if len(accepted) >= 3:
+                return
+            parsed = self._parse_here_route(candidate, len(accepted))
+            if parsed is None:
+                return
+            route_miles = parsed.distance_meters / METERS_PER_MILE
+            if has_backtracking(parsed.coords, route_miles, direct_miles):
+                return
+            if any(is_near_duplicate_route(parsed.coords, existing.coords) for existing in accepted):
+                return
+            accepted.append(
+                RawRoute(
+                    route_id=f"route-{len(accepted) + 1}",
+                    name=f"Route {len(accepted) + 1}",
+                    coords=parsed.coords,
+                    distance_meters=parsed.distance_meters,
+                    duration_seconds=parsed.duration_seconds,
+                    spans=parsed.spans,
+                )
+            )
+
+        for cand in raw_candidates:
+            _try_accept(cand)
+
+        # If HERE returned fewer than 3 genuine routes, request offset via points
+        if len(accepted) < 3:
+            for via_pt in compute_offset_via_points(origin, destination):
+                if len(accepted) >= 3:
+                    break
+                try:
+                    via_candidates = self._request_routes(
+                        origin=origin,
+                        destination=destination,
+                        departure_iso=departure_iso,
+                        gross_weight_kg=gross_weight_kg,
+                        alternatives=0,
+                        via=via_pt,
+                    )
+                except ProviderError:
+                    continue
+                for cand in via_candidates:
+                    _try_accept(cand)
+
+        if not accepted:
+            raise NoRouteFoundError(
+                "No valid truck route could be found between the selected origin and destination."
+            )
+
+        fewer_reason: str | None = None
+        if len(accepted) < 3:
+            fewer_reason = (
+                f"Only {len(accepted)} distinct non-backtracking truck route(s) exist "
+                "between these locations for the specified vehicle weight."
+            )
+
+        return RouteFetchResult(routes=accepted, fewer_routes_reason=fewer_reason)
