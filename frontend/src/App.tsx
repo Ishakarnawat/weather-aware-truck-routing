@@ -10,11 +10,12 @@ import {
 } from 'lucide-react';
 import { CheckpointTable } from './components/CheckpointTable';
 import { ComparisonTable } from './components/ComparisonTable';
+import { CorridorHeatmapControls } from './components/CorridorHeatmapControls';
 import { RouteCard } from './components/RouteCard';
 import { RouteForm } from './components/RouteForm';
 import { RouteMap } from './components/RouteMap';
-import { fetchHealth, planRoute, type HealthResponse } from './lib/api';
-import type { PlanRequestPayload, PlanResponse } from './types/weatherRoute';
+import { fetchCorridor, fetchHealth, planRoute, type HealthResponse } from './lib/api';
+import type { CorridorResponse, PlanRequestPayload, PlanResponse } from './types/weatherRoute';
 
 type HealthState =
   | { status: 'loading'; slow: boolean }
@@ -27,6 +28,13 @@ export function App() {
   const [planError, setPlanError] = useState<string | null>(null);
   const [planData, setPlanData] = useState<PlanResponse | null>(null);
   const [selectedRouteId, setSelectedRouteId] = useState<string | null>(null);
+
+  const [corridorData, setCorridorData] = useState<CorridorResponse | null>(null);
+  const [loadingCorridor, setLoadingCorridor] = useState(false);
+  const [corridorError, setCorridorError] = useState<string | null>(null);
+  const [heatmapEnabled, setHeatmapEnabled] = useState(true);
+  const [heatmapHour, setHeatmapHour] = useState(0);
+  const [heatmapPlaying, setHeatmapPlaying] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -52,15 +60,42 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!heatmapPlaying) return;
+    const timer = window.setInterval(() => {
+      setHeatmapHour((prev) => (prev >= 48 ? 0 : prev + 1));
+    }, 650);
+    return () => window.clearInterval(timer);
+  }, [heatmapPlaying]);
+
   const handlePlanSubmit = async (payload: PlanRequestPayload) => {
     setLoadingPlan(true);
     setPlanError(null);
+    setHeatmapPlaying(false);
+    setHeatmapHour(0);
+    setCorridorData(null);
+    setCorridorError(null);
+
     try {
       const result = await planRoute(payload);
       setPlanData(result);
       setSelectedRouteId(
         result.recommendation.recommended_route_id ?? result.routes[0]?.route_id ?? null,
       );
+
+      // Load all 0..48h corridor heatmap points once
+      setLoadingCorridor(true);
+      fetchCorridor(
+        result.routes.map((r) => ({ route_id: r.route_id, geometry: r.geometry })),
+        result.departure_time,
+        result.load_weight_lb,
+      )
+        .then((corridor) => setCorridorData(corridor))
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : 'Corridor forecast unavailable.';
+          setCorridorError(msg);
+        })
+        .finally(() => setLoadingCorridor(false));
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Failed to plan route.';
       setPlanError(message);
@@ -115,7 +150,6 @@ export function App() {
       </header>
 
       <main className="flex-1 max-w-[1600px] w-full mx-auto p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-5 items-start">
-        {/* Side Panel */}
         <aside className="space-y-4">
           <RouteForm loading={loadingPlan} onSubmit={handlePlanSubmit} />
 
@@ -181,14 +215,33 @@ export function App() {
           )}
         </aside>
 
-        {/* Main Map & Tables Area */}
         <section className="space-y-4 min-w-0">
           <RouteMap
             routes={planData?.routes ?? []}
             selectedRouteId={selectedRoute?.route_id ?? null}
             recommendedRouteId={planData?.recommendation.recommended_route_id ?? null}
             onSelectRoute={setSelectedRouteId}
+            corridorData={corridorData}
+            heatmapEnabled={heatmapEnabled}
+            heatmapHour={heatmapHour}
           />
+
+          {planData && (
+            <CorridorHeatmapControls
+              baseHourUtc={corridorData?.base_hour_utc ?? null}
+              loading={loadingCorridor}
+              error={corridorError}
+              enabled={heatmapEnabled}
+              hour={heatmapHour}
+              playing={heatmapPlaying}
+              onToggleEnabled={() => setHeatmapEnabled((v) => !v)}
+              onChangeHour={(h) => {
+                setHeatmapPlaying(false);
+                setHeatmapHour(h);
+              }}
+              onTogglePlay={() => setHeatmapPlaying((p) => !p)}
+            />
+          )}
 
           {!planData && !loadingPlan && (
             <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6 text-center space-y-2">

@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import { formatEtaUtc, RISK_LEVEL_ORDER, RISK_STYLES } from '../lib/riskColors';
-import type { Checkpoint, RouteOption } from '../types/weatherRoute';
+import type { Checkpoint, CorridorResponse, RouteOption } from '../types/weatherRoute';
 
 interface RouteMapProps {
   routes: RouteOption[];
   selectedRouteId: string | null;
   recommendedRouteId: string | null;
   onSelectRoute: (routeId: string) => void;
+  corridorData: CorridorResponse | null;
+  heatmapEnabled: boolean;
+  heatmapHour: number;
 }
 
 const OPENFREEMAP_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
@@ -50,6 +53,9 @@ export function RouteMap({
   selectedRouteId,
   recommendedRouteId,
   onSelectRoute,
+  corridorData,
+  heatmapEnabled,
+  heatmapHour,
 }: RouteMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
@@ -59,8 +65,11 @@ export function RouteMap({
   const routesRef = useRef(routes);
   const selectedIdRef = useRef(selectedRouteId);
   const recommendedIdRef = useRef(recommendedRouteId);
+  const corridorRef = useRef(corridorData);
+  const heatmapEnabledRef = useRef(heatmapEnabled);
+  const heatmapHourRef = useRef(heatmapHour);
 
-  const syncDataToMap = useCallback(() => {
+  const syncRoutesAndCheckpoints = useCallback(() => {
     const map = mapRef.current;
     if (!map || !loadedRef.current) return;
 
@@ -122,6 +131,47 @@ export function RouteMap({
     }
   }, []);
 
+  const syncCorridorHeatmap = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || !loadedRef.current) return;
+
+    const layer = map.getLayer('corridor-heatmap-layer');
+    if (layer) {
+      map.setLayoutProperty(
+        'corridor-heatmap-layer',
+        'visibility',
+        heatmapEnabledRef.current ? 'visible' : 'none',
+      );
+    }
+
+    const source = map.getSource('corridor-heatmap-source') as maplibregl.GeoJSONSource | undefined;
+    if (!source) return;
+
+    const data = corridorRef.current;
+    const hour = heatmapHourRef.current;
+    if (!data || !data.points.length) {
+      source.setData({ type: 'FeatureCollection', features: [] });
+      return;
+    }
+
+    const features = data.points.map((pt) => {
+      const level = pt.risks[hour] ?? 'Unavailable';
+      return {
+        type: 'Feature' as const,
+        properties: {
+          risk_level: level,
+          color: RISK_STYLES[level]?.hex ?? '#64748B',
+        },
+        geometry: {
+          type: 'Point' as const,
+          coordinates: [pt.lng, pt.lat],
+        },
+      };
+    });
+
+    source.setData({ type: 'FeatureCollection', features });
+  }, []);
+
   useEffect(() => {
     onSelectRef.current = onSelectRoute;
   }, [onSelectRoute]);
@@ -130,8 +180,15 @@ export function RouteMap({
     routesRef.current = routes;
     selectedIdRef.current = selectedRouteId;
     recommendedIdRef.current = recommendedRouteId;
-    syncDataToMap();
-  }, [routes, selectedRouteId, recommendedRouteId, syncDataToMap]);
+    syncRoutesAndCheckpoints();
+  }, [routes, selectedRouteId, recommendedRouteId, syncRoutesAndCheckpoints]);
+
+  useEffect(() => {
+    corridorRef.current = corridorData;
+    heatmapEnabledRef.current = heatmapEnabled;
+    heatmapHourRef.current = heatmapHour;
+    syncCorridorHeatmap();
+  }, [corridorData, heatmapEnabled, heatmapHour, syncCorridorHeatmap]);
 
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -157,6 +214,26 @@ export function RouteMap({
 
     map.on('load', () => {
       loadedRef.current = true;
+
+      map.addSource('corridor-heatmap-source', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+
+      map.addLayer({
+        id: 'corridor-heatmap-layer',
+        type: 'circle',
+        source: 'corridor-heatmap-source',
+        layout: {
+          visibility: heatmapEnabledRef.current ? 'visible' : 'none',
+        },
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 18, 6, 30, 9, 44],
+          'circle-blur': 0.85,
+          'circle-color': ['get', 'color'],
+          'circle-opacity': ['case', ['==', ['get', 'risk_level'], 'Low'], 0.22, 0.45],
+        },
+      });
 
       map.addSource('routes-source', {
         type: 'geojson',
@@ -244,7 +321,8 @@ export function RouteMap({
         map.getCanvas().style.cursor = '';
       });
 
-      syncDataToMap();
+      syncRoutesAndCheckpoints();
+      syncCorridorHeatmap();
     });
 
     mapRef.current = map;
@@ -254,7 +332,7 @@ export function RouteMap({
       map.remove();
       mapRef.current = null;
     };
-  }, [syncDataToMap]);
+  }, [syncRoutesAndCheckpoints, syncCorridorHeatmap]);
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-slate-200/80 overflow-hidden flex flex-col">
