@@ -1,17 +1,45 @@
 """API views for WeatherRoute."""
 
-from datetime import datetime, timezone
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 from django.conf import settings
 from rest_framework.decorators import api_view
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from .services.routing_provider import HereRoutingProvider, ProviderError
+from .serializers import (
+    FORECAST_WINDOW_HOURS,
+    CorridorRequestSerializer,
+    PlanRequestSerializer,
+)
+from .services.checkpoints import sample_route_checkpoints
+from .services.corridor import compute_corridor_heatmap
+from .services.geo import METERS_PER_MILE
+from .services.recommendation import (
+    CheckpointRiskInput,
+    RouteEvaluationInput,
+    recommend_routes,
+)
+from .services.risk import calculate_overall_risk
+from .services.routing_provider import (
+    HereRoutingProvider,
+    PlaceLocation,
+    ProviderError,
+)
+from .services.weather import OpenMeteoClient, WeatherProviderError
+
+_WEATHER_CLIENT = OpenMeteoClient()
 
 
 def get_routing_provider() -> HereRoutingProvider:
     """Factory for the configured routing/geocoding provider."""
     return HereRoutingProvider(api_key=settings.HERE_API_KEY)
+
+
+def get_weather_client() -> OpenMeteoClient:
+    """Return shared Open-Meteo client with 30-minute in-memory cache."""
+    return _WEATHER_CLIENT
 
 
 @api_view(["GET"])
@@ -58,3 +86,237 @@ def autocomplete(request: Request) -> Response:
             ],
         }
     )
+
+
+@api_view(["POST"])
+def plan_route(request: Request) -> Response:
+    """Plan up to 3 truck routes, sample ETA weather checkpoints, and recommend the safest route."""
+    serializer = PlanRequestSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(
+            {"error": "Invalid route plan input.", "details": serializer.errors},
+            status=400,
+        )
+
+    data = serializer.validated_data
+    departure_time: datetime = data["departure_time"]
+    load_weight_lb: float = float(data["load_weight_lb"])
+    interval_miles: int = int(data["sampling_interval_miles"])
+    empty_truck_lb: int = settings.EMPTY_TRUCK_WEIGHT_LB
+    gross_weight_lb: float = load_weight_lb + empty_truck_lb
+
+    routing_provider = get_routing_provider()
+    weather_client = get_weather_client()
+
+    try:
+        if data.get("origin_lat") is not None and data.get("origin_lng") is not None:
+            origin_loc = PlaceLocation(
+                label=data["origin"],
+                lat=float(data["origin_lat"]),
+                lng=float(data["origin_lng"]),
+            )
+        else:
+            origin_loc = routing_provider.geocode(data["origin"])
+
+        if data.get("destination_lat") is not None and data.get("destination_lng") is not None:
+            dest_loc = PlaceLocation(
+                label=data["destination"],
+                lat=float(data["destination_lat"]),
+                lng=float(data["destination_lng"]),
+            )
+        else:
+            dest_loc = routing_provider.geocode(data["destination"])
+
+        route_result = routing_provider.get_truck_routes(
+            origin=(origin_loc.lat, origin_loc.lng),
+            destination=(dest_loc.lat, dest_loc.lng),
+            departure_time=departure_time,
+            gross_weight_lb=gross_weight_lb,
+        )
+    except ProviderError as exc:
+        return Response({"error": str(exc)}, status=exc.status_code)
+
+    # Ensure trip duration fits inside the 7-day forecast window
+    forecast_limit = datetime.now(timezone.utc) + timedelta(hours=FORECAST_WINDOW_HOURS)
+    for raw_route in route_result.routes:
+        arrival_utc = departure_time + timedelta(seconds=raw_route.duration_seconds)
+        if arrival_utc > forecast_limit:
+            return Response(
+                {
+                    "error": (
+                        f"Trip arrival ({arrival_utc.strftime('%Y-%m-%d %H:%M UTC')}) exceeds the "
+                        f"{FORECAST_WINDOW_HOURS}-hour forecast window. Choose an earlier departure."
+                    )
+                },
+                status=400,
+            )
+
+    # Sample checkpoints along each route
+    sampled_by_route = []
+    all_coords: list[tuple[float, float]] = []
+    for raw_route in route_result.routes:
+        cps = sample_route_checkpoints(
+            coords=raw_route.coords,
+            spans=raw_route.spans,
+            total_distance_meters=raw_route.distance_meters,
+            total_duration_seconds=raw_route.duration_seconds,
+            departure_time=departure_time,
+            interval_miles=interval_miles,
+        )
+        sampled_by_route.append((raw_route, cps))
+        for cp in cps:
+            all_coords.append((cp.lat, cp.lng))
+
+    try:
+        forecasts = weather_client.fetch_hourly_forecasts(all_coords)
+    except WeatherProviderError as exc:
+        return Response({"error": str(exc)}, status=exc.status_code)
+
+    eval_inputs: list[RouteEvaluationInput] = []
+    route_checkpoints_payload: dict[str, list[dict]] = {}
+
+    for raw_route, cps in sampled_by_route:
+        cp_eval_inputs: list[CheckpointRiskInput] = []
+        cp_dicts: list[dict] = []
+
+        for cp in cps:
+            wp = weather_client.get_weather_for_eta(forecasts, cp.lat, cp.lng, cp.eta_utc)
+            if wp is None:
+                assessment = calculate_overall_risk(None, None, None, load_weight_lb)
+                weather_dict = {
+                    "wind_mph": None,
+                    "wind_gusts_mph": None,
+                    "rain_in_hr": None,
+                    "snow_in_hr": None,
+                    "forecast_hour_utc": None,
+                }
+            else:
+                assessment = calculate_overall_risk(
+                    wind_mph=wp.wind_mph,
+                    rain_in_hr=wp.rain_in_hr,
+                    snow_in_hr=wp.snow_in_hr,
+                    load_weight_lb=load_weight_lb,
+                )
+                weather_dict = {
+                    "wind_mph": round(wp.wind_mph, 1) if wp.wind_mph is not None else None,
+                    "wind_gusts_mph": round(wp.wind_gusts_mph, 1) if wp.wind_gusts_mph is not None else None,
+                    "rain_in_hr": round(wp.rain_in_hr, 2) if wp.rain_in_hr is not None else None,
+                    "snow_in_hr": round(wp.snow_in_hr, 2) if wp.snow_in_hr is not None else None,
+                    "forecast_hour_utc": wp.forecast_hour_utc,
+                }
+
+            cp_eval_inputs.append(
+                CheckpointRiskInput(
+                    mile_marker=cp.mile_marker,
+                    risk_level=assessment.level,
+                    reason=assessment.reason,
+                )
+            )
+            cp_dicts.append(
+                {
+                    "index": cp.index,
+                    "lat": cp.lat,
+                    "lng": cp.lng,
+                    "mile_marker": cp.mile_marker,
+                    "eta_utc": cp.eta_utc.isoformat(),
+                    "elapsed_seconds": cp.elapsed_seconds,
+                    "eta_source": cp.eta_source,
+                    "weather": weather_dict,
+                    "risk_level": assessment.level.value,
+                    "risk_reason": assessment.reason,
+                    "load_escalated": assessment.load_escalated,
+                }
+            )
+
+        distance_miles = raw_route.distance_meters / METERS_PER_MILE
+        eval_inputs.append(
+            RouteEvaluationInput(
+                route_id=raw_route.route_id,
+                name=raw_route.name,
+                distance_miles=distance_miles,
+                duration_seconds=raw_route.duration_seconds,
+                checkpoints=cp_eval_inputs,
+            )
+        )
+        route_checkpoints_payload[raw_route.route_id] = cp_dicts
+
+    rec = recommend_routes(eval_inputs)
+    summary_by_id = {s.route_id: s for s in rec.routes}
+
+    routes_payload = []
+    for raw_route, _ in sampled_by_route:
+        summary = summary_by_id[raw_route.route_id]
+        eta_utc = (departure_time + timedelta(seconds=raw_route.duration_seconds)).isoformat()
+        routes_payload.append(
+            {
+                "route_id": raw_route.route_id,
+                "name": raw_route.name,
+                "distance_miles": summary.distance_miles,
+                "duration_seconds": summary.duration_seconds,
+                "eta_utc": eta_utc,
+                "geometry": [[round(lng, 5), round(lat, 5)] for lat, lng in raw_route.coords],
+                "miles_by_risk": summary.miles_by_risk,
+                "average_risk": summary.average_risk,
+                "incomplete_forecast": summary.incomplete_forecast,
+                "eligible": summary.eligible,
+                "ineligibility_reasons": summary.ineligibility_reasons,
+                "rank": summary.rank,
+                "checkpoints": route_checkpoints_payload[raw_route.route_id],
+            }
+        )
+
+    return Response(
+        {
+            "origin": {
+                "label": origin_loc.label,
+                "lat": origin_loc.lat,
+                "lng": origin_loc.lng,
+            },
+            "destination": {
+                "label": dest_loc.label,
+                "lat": dest_loc.lat,
+                "lng": dest_loc.lng,
+            },
+            "departure_time": departure_time.isoformat(),
+            "load_weight_lb": load_weight_lb,
+            "empty_truck_weight_lb": empty_truck_lb,
+            "gross_weight_lb": gross_weight_lb,
+            "sampling_interval_miles": interval_miles,
+            "rest_breaks_modeled": False,
+            "fewer_routes_reason": route_result.fewer_routes_reason,
+            "recommendation": {
+                "recommended_route_id": rec.recommended_route_id,
+                "has_safe_route": rec.has_safe_route,
+                "headline": rec.headline,
+                "explanation": rec.explanation,
+            },
+            "routes": routes_payload,
+        }
+    )
+
+
+@api_view(["POST"])
+def corridor_heatmap(request: Request) -> Response:
+    """Return 0..48h weather risk grid along the routes' corridor."""
+    serializer = CorridorRequestSerializer(data=request.data)
+    if not serializer.is_valid():
+        return Response(
+            {"error": "Invalid corridor request.", "details": serializer.errors},
+            status=400,
+        )
+
+    data = serializer.validated_data
+    geometries = [r["geometry"] for r in data["routes"]]
+    weather_client = get_weather_client()
+
+    try:
+        payload = compute_corridor_heatmap(
+            route_geometries=geometries,
+            departure_time=data["departure_time"],
+            load_weight_lb=float(data["load_weight_lb"]),
+            weather_client=weather_client,
+        )
+    except WeatherProviderError as exc:
+        return Response({"error": str(exc)}, status=exc.status_code)
+
+    return Response(payload)

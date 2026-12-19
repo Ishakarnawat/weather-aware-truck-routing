@@ -6,4 +6,6 @@ from . import views
 urlpatterns = [
     path("health", views.health, name="health"),
     path("autocomplete", views.autocomplete, name="autocomplete"),
+    path("plan", views.plan_route, name="plan"),
+    path("corridor", views.corridor_heatmap, name="corridor"),
 ]
